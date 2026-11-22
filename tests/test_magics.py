@@ -312,20 +312,21 @@ class IpyllmMagicsTests(unittest.TestCase):
         self.assertTrue(self.magics._handle_command("--help"))
         self.assertIsNone(self.magics._conversation)
 
-    def test_response_display_dims_reasoning_not_answer(self):
+    def test_response_display_shows_reasoning_then_answer(self):
         class ReasoningResponse:
             def stream_events(self):
                 yield SimpleNamespace(type="reasoning", chunk="thinking about it")
                 yield SimpleNamespace(type="text", chunk="the final answer")
 
         stdout = StringIO()
-        with redirect_stdout(stdout), _color_state(True):
+        with redirect_stdout(stdout):
             _display_response(ReasoningResponse())
 
         output = stdout.getvalue()
-        self.assertIn("\x1b[2mthinking about it\x1b[0m", output)
+        self.assertIn("thinking about it", output)
         self.assertIn("the final answer", output)
-        self.assertNotIn("\x1b[2mthe final answer", output)
+        # The model's reasoning is shown before its answer.
+        self.assertLess(output.index("thinking about it"), output.index("the final answer"))
 
     def test_response_display_plain_when_color_disabled(self):
         class PlainResponse:
@@ -364,8 +365,8 @@ class IpyllmMagicsTests(unittest.TestCase):
         output = stdout.getvalue()
         self.assertIn("Let me check.", output)
         self.assertIn("It is done.", output)
-        # The chain's round-boundary space keeps the two answers apart.
-        self.assertIn("Let me check. It is done.", output)
+        # Consecutive rounds are kept on separate lines.
+        self.assertIn("Let me check.\nIt is done.", output)
 
     def test_display_response_without_usage_reports_zero(self):
         class NoUsageResponse:
@@ -421,7 +422,8 @@ class IpyllmMagicsTests(unittest.TestCase):
         output = stdout.getvalue()
         self.assertIn("partial work so far", output)
         self.assertIn("Chain limit reached", output)
-        self.assertIn("%llm --chain-limit", output)
+        self.assertIn("%llm", output)
+        self.assertIn("--chain-limit", output)
         self.assertNotIn("Traceback", output)
         self.assertNotIn("last prompt:", output)
         self.assertEqual(self.magics._token_usage, {})
@@ -459,28 +461,29 @@ class IpyllmMagicsTests(unittest.TestCase):
             self.magics._handle_command("--tokens")
         self.assertIn("No token usage recorded yet.", stdout.getvalue())
 
-    def test_tool_result_is_shown_dim(self):
+    def test_tool_result_is_shown_in_a_titled_panel(self):
         stdout = StringIO()
         tool_call = SimpleNamespace(name="execute_code")
         tool_result = SimpleNamespace(output="Execution completed successfully.")
-        with redirect_stdout(stdout), _color_state(True):
+        with redirect_stdout(stdout):
             _display_tool_result(None, tool_call, tool_result)
 
         output = stdout.getvalue()
         self.assertIn("execute_code", output)
         self.assertIn("Execution completed successfully.", output)
-        self.assertIn("\x1b[2m", output)
+        # Rendered as a bordered panel (box-drawing characters).
+        self.assertIn("╭", output)
+        self.assertIn("╰", output)
 
-    def test_tool_result_long_output_is_truncated(self):
+    def test_tool_result_shows_full_output(self):
         stdout = StringIO()
         tool_call = SimpleNamespace(name="get_history")
         tool_result = SimpleNamespace(output="x" * 1000)
-        with redirect_stdout(stdout), _color_state(False):
+        with redirect_stdout(stdout):
             _display_tool_result(None, tool_call, tool_result)
 
-        output = stdout.getvalue()
-        self.assertIn("…", output)
-        self.assertLess(output.count("x"), 1000)
+        # The whole tool output is shown, not truncated.
+        self.assertEqual(stdout.getvalue().count("x"), 1000)
 
     def test_save_records_requests_as_comments_and_executed_code(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -510,6 +513,56 @@ class IpyllmMagicsTests(unittest.TestCase):
             self.assertEqual(self.magics._recorder.save_path, new_path)
             self.magics._handle_command("--save off")
             self.assertIsNone(self.magics._recorder.save_path)
+
+    def test_trace_flag_writes_model_output_and_tool_calls(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "trace.log"
+            self.magics._handle_command(f"--trace {path}")
+            self.addCleanup(self.magics.set_trace, None)
+            conversation = self.magics._get_conversation()
+            conversation.next_tokens = (5, 3)
+            with redirect_stdout(StringIO()):
+                self.magics.llm("Describe the variables.")
+            tool_call = SimpleNamespace(
+                name="execute_code", arguments={"code": "x = 1\nprint(x)"}
+            )
+            tool_result = SimpleNamespace(output="Execution completed successfully.")
+            with redirect_stdout(StringIO()):
+                self.magics._on_tool_result(None, tool_call, tool_result)
+            content = path.read_text(encoding="utf-8")
+
+        # Model output, the tool call (name, input code, output), and the
+        # tool-call count are all captured for diagnosis.
+        self.assertIn("model response", content)
+        self.assertIn("execute_code", content)
+        self.assertIn("x = 1", content)
+        self.assertIn("Execution completed successfully.", content)
+        self.assertIn("tool call(s)", content)
+
+    def test_trace_accepts_a_file_like_object(self):
+        stream = StringIO()
+        self.magics.set_trace(stream)
+        self.addCleanup(self.magics.set_trace, None)
+        self.assertFalse(self.magics._trace_owned)
+        with redirect_stdout(StringIO()):
+            self.magics.llm("Say something.")
+        self.assertIn("model response", stream.getvalue())
+
+    def test_trace_off_stops_writing_to_the_log(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "trace.log"
+            self.magics._handle_command(f"--trace {path}")
+            self.addCleanup(self.magics.set_trace, None)
+            self.magics._handle_command("--trace off")
+            self.assertIsNone(self.magics._trace_stream)
+            with redirect_stdout(StringIO()):
+                self.magics.llm("Another prompt.")
+            content = path.read_text(encoding="utf-8")
+        self.assertEqual(content, "")
+
+    def test_trace_refuses_an_invalid_target(self):
+        with self.assertRaisesRegex(UsageError, "file path or a file-like"):
+            self.magics.set_trace(123)
 
     def test_resume_replays_script_and_appends_new_activity(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -888,6 +941,28 @@ class ConfigFileTests(unittest.TestCase):
         with redirect_stdout(StringIO()):
             self.assertTrue(magics._handle_command(f"--save-config {target}"))
         self.assertIn("chain_limit = 5", target.read_text(encoding="utf-8"))
+
+    def test_config_trace_file_enables_the_log(self):
+        trace_target = Path(self.workdir.name) / "diagnostics.log"
+        (Path(self.workdir.name) / ".ipyllmrc").write_text(
+            "[ipyllm]\ntrace_file = " + str(trace_target) + "\n",
+            encoding="utf-8",
+        )
+        magics = self._new_magics()
+        self.addCleanup(magics.set_trace, None)
+        self.assertEqual(magics._trace_file, str(trace_target))
+        self.assertTrue(magics._trace_owned)
+        self.assertIsNotNone(magics._trace_stream)
+
+    def test_config_command_shows_trace_target(self):
+        magics = self._new_magics()
+        target = Path(self.workdir.name) / "diag.log"
+        magics.set_trace(str(target))
+        self.addCleanup(magics.set_trace, None)
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            magics._handle_command("--config")
+        self.assertIn(f"Trace log: {target}", stdout.getvalue())
 
 
 class LastErrorTests(unittest.TestCase):

@@ -61,12 +61,13 @@ that prompt and the running total for the session, both read from the model
 provider's usage via the `llm` Python API:
 
 ```
-tokens · last prompt: 351 (327 in, 24 out) · session: 702 (654 in, 48 out) · model: gpt-4o
+tokens · last prompt: 351 (327 in, 24 out) · session: 702 (654 in, 48 out) · tools: 2 · model: gpt-4o
 ```
 
 "last prompt" counts every model round that prompt triggered (a prompt that
-makes tool calls sums all of its rounds), and "session" is the cumulative total
-for that model in this IPython session. When you switch models with
+makes tool calls sums all of its rounds), "tools" counts how many times the
+model called a tool during that prompt, and "session" is the cumulative token
+total for that model in this IPython session. When you switch models with
 `%llm --model`, each model keeps its own running total. Review the per-model
 totals at any time with:
 
@@ -275,6 +276,47 @@ with a clear error.
     for media) is included in the request to the model. Review the files and
     the provider's data handling before referencing sensitive ones.
 
+## Reading the model's work
+
+As a prompt is processed, `ipyllm` renders the model's activity so you can see
+progress:
+
+* the model's reply text streams to the terminal as it is produced, with its
+  reasoning (thinking) shown dimmed on its own line above the answer;
+* each tool call is drawn as a bordered panel titled with the tool name,
+  showing the input, a separating rule, and the output;
+* code passed to a tool (for example the `code` argument of `execute_code`) is
+  syntax-highlighted.
+
+This keeps the terminal readable: you see *what* the model did and *how often*
+it called tools (the token line reports a `tools: N` count) without the raw
+stream of intermediate output flooding the screen.
+
+For a durable record you can read afterwards, enable the trace log with
+`%llm --trace FILE`. Every model reply, every tool call (name, input, output),
+and a per-prompt summary (tool-call count and token usage) are appended to
+`FILE` as clean, plain text:
+
+```ipython
+%llm --trace diagnostics.log
+%llm Explain why the last computation failed and fix it.
+%llm --trace off
+```
+
+`FILE` may be any file path. When driving `ipyllm` from Python (rather than a
+magic), the trace target can also be any file-like object — a `StringIO`, a
+pty, an already-open file — by calling `set_trace` on the `IpyllmMagics`
+instance directly:
+
+```ipython
+from io import StringIO
+llm_magics.set_trace(StringIO())   # or a path: llm_magics.set_trace("diagnostics.log")
+```
+
+The trace is written in append mode so a session's log accumulates across
+prompts. Stop it with `%llm --trace off`, or set a default with the
+`trace_file` key in `.ipyllmrc`.
+
 ## Commands
 
 | Command | Purpose |
@@ -287,6 +329,8 @@ with a clear error.
 | `%llm --skills` | List discovered skills and descriptions. |
 | `%llm --save FILE.py` | Save subsequent requests as comments and model-executed Python to a new script. |
 | `%llm --save off` | Stop saving to the current script. |
+| `%llm --trace FILE` | Append every model reply and tool call to `FILE` for later diagnosis. |
+| `%llm --trace off` | Stop writing to the trace log. |
 | `%llm --resume FILE.py` | Execute a saved session in the current namespace and continue appending to it. |
 | `%llm --chain-limit N` | Set the maximum model/tool rounds per prompt (default: `10`). |
 | `%llm --config` | Show the effective model and approval setting. |
@@ -390,6 +434,7 @@ model = ollama/llama3
 require_approval = on
 debug = off
 save_session = off
+trace_file = off
 chain_limit = 10
 ```
 
@@ -401,6 +446,7 @@ Recognized keys (all optional):
 | `require_approval` | Ask before executing model-requested code. | `on` / `off` |
 | `debug` | Show IPython tracebacks for model-executed code. | `on` / `off` |
 | `save_session` | Session script to append to, or none. | a file path, `off`, or omit |
+| `trace_file` | Trace log for model output and tool calls, or none. | a file path, `off`, or omit |
 | `chain_limit` | Maximum model/tool rounds per prompt. | positive integer |
 
 The `[ipyllm]` header is optional (a flat `key = value` file also works). Keys

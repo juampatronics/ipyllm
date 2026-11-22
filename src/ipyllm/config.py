@@ -19,7 +19,14 @@ from IPython.core.error import UsageError
 
 CONFIG_FILE = ".ipyllmrc"
 CONFIG_SECTION = "ipyllm"
-CONFIG_KEYS = ("model", "require_approval", "debug", "save_session", "chain_limit")
+CONFIG_KEYS = (
+    "model",
+    "require_approval",
+    "debug",
+    "save_session",
+    "trace_file",
+    "chain_limit",
+)
 
 
 def find_config_file() -> Path | None:

@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import builtins
-import os
 import re
 import shlex
 import sys
@@ -34,6 +33,7 @@ from .config import (
     read_config_values,
 )
 from .diagnostics import DiagnosticRunner
+from .display import Display, _display_response, _display_tool_result  # noqa: F401
 from .inspectors import describe_object as _describe_object
 from .recorder import SessionRecorder
 from .resources import parse_resources
@@ -71,116 +71,9 @@ _HIDDEN_NAMES = {
 _SKILL_SELECTOR = re.compile(r"^/([^\s]+)(?:\s+|$)")
 
 
-# --- Readable output styling ---------------------------------------------
-
-_ANSI_DIM = "\x1b[2m"
-_ANSI_RESET = "\x1b[0m"
-_DISPLAY_RESULT_CHARS = 400
-
-
-def _color_enabled(stream) -> bool:
-    """Whether ANSI styling should be emitted on ``stream``."""
-    if os.environ.get("NO_COLOR") is not None:
-        return False
-    if os.environ.get("FORCE_COLOR") is not None:
-        return True
-    try:
-        return bool(stream.isatty())
-    except (AttributeError, ValueError, OSError):
-        return False
-
-
-def _dim(text: str, enabled: bool) -> str:
-    """Wrap ``text`` in dim styling, or return it unchanged when disabled."""
-    if not enabled:
-        return text
-    return f"{_ANSI_DIM}{text}{_ANSI_RESET}"
-
-
-def _truncate_display(text: str, limit: int = _DISPLAY_RESULT_CHARS) -> str:
-    if len(text) <= limit:
-        return text
-    return text[:limit].rstrip() + "…"
-
-
-def _response_rounds(response):
-    """Yield the individual responses making up ``response``.
-
-    A chained (tool-call) response yields one entry per model round; a
-    single response yields itself. Every yielded object exposes
-    ``stream_events()`` and, when the provider supports it, ``usage()``.
-    """
-    rounds = getattr(response, "responses", None)
-    if rounds is None:
-        yield response
-        return
-    yield from rounds()
-
-
-def _display_response(response) -> tuple[int, int]:
-    """Print a model response with readable styling.
-
-    The model's answer text is written in the normal foreground while its
-    reasoning (thought) is dimmed. Intermediate tool results are rendered by
-    ``_display_tool_result``. When color is disabled (output is piped or
-    ``NO_COLOR`` is set) everything is printed as plain text.
-
-    Returns the (input, output) token counts summed across every round of the
-    response; each value is ``0`` when the provider did not report it.
-    """
-    stream = sys.stdout
-    dim = _color_enabled(stream)
-    total_input = 0
-    total_output = 0
-    last_char = ""
-    for round_response in _response_rounds(response):
-        first_text = True
-        for event in round_response.stream_events():
-            etype = getattr(event, "type", None)
-            chunk = getattr(event, "chunk", "") or ""
-            if etype == "text" and chunk:
-                if (
-                    first_text
-                    and last_char
-                    and not last_char.isspace()
-                    and not chunk[0].isspace()
-                ):
-                    # Mirror the chain's round-boundary space so consecutive
-                    # answers do not run together.
-                    stream.write(" ")
-                first_text = False
-            if not chunk:
-                continue
-            if etype == "reasoning":
-                stream.write(_dim(chunk, dim))
-            elif etype == "text":
-                stream.write(chunk)
-                last_char = chunk[-1]
-            # tool_call_* / tool_result events are rendered by _display_tool_result.
-            stream.flush()
-        usage_fn = getattr(round_response, "usage", None)
-        if callable(usage_fn):
-            usage = usage_fn()
-            total_input += getattr(usage, "input", 0) or 0
-            total_output += getattr(usage, "output", 0) or 0
-    stream.write("\n")
-    stream.flush()
-    return total_input, total_output
-
-
-def _display_tool_result(tool, tool_call, tool_result) -> None:
-    """Show an intermediate tool result in dim text.
-
-    Wired in as the ``after_call`` callback so each result appears dim,
-    between the answer text that precedes and follows it.
-    """
-    output = str(tool_result.output or "").strip()
-    line = f"· {tool_call.name}"
-    if output:
-        line += f": {_truncate_display(output)}"
-    stream = sys.stdout
-    stream.write(_dim(line + "\n", _color_enabled(stream)))
-    stream.flush()
+# Readable output (model text, tool-call panels, trace log) lives in
+# ``ipyllm.display``; ``_display_response`` and ``_display_tool_result`` are
+# re-exported above for backwards compatibility.
 
 
 @magics_class
@@ -232,6 +125,10 @@ class IpyllmMagics(Magics):
         self._recorder = SessionRecorder(shell)
         self._diagnostics = DiagnosticRunner(shell, self._ask)
         self._config_path: Path | None = None
+        self._trace_file = None  # configured value: path (str) or file-like, or None
+        self._trace_stream = None  # opened file object for the trace, or None
+        self._trace_owned = False  # whether we opened the trace stream ourselves
+        self._active_display: Display | None = None
         self._apply_config_file()
 
     @line_cell_magic
@@ -291,6 +188,8 @@ class IpyllmMagics(Magics):
                 f"<skill-instructions>\n{instructions}\n</skill-instructions>"
             )
         fragments.extend(resource_fragments)
+        display = self._get_display()
+        self._active_display = display
         try:
             response = conversation.chain(
                 contextual_prompt,
@@ -299,23 +198,18 @@ class IpyllmMagics(Magics):
                 attachments=attachments or None,
                 chain_limit=self.chain_limit,
             )
-            last_input, last_output = _display_response(response)
+            last_input, last_output = _display_response(response, display)
         except ValueError as exc:
             if not str(exc).startswith("Chain limit of "):
                 raise
-            stream = sys.stdout
-            stream.write(
-                _dim(
-                    f"\nChain limit reached: the model used all {self.chain_limit} "
-                    "tool rounds without producing a final answer. Ask a more "
-                    "focused question, or raise the limit with "
-                    f"%llm --chain-limit <N>.\n",
-                    _color_enabled(stream),
-                )
+            display.note(
+                "Chain limit reached: the model used all "
+                f"{self.chain_limit} tool rounds without producing a final "
+                "answer. Ask a more focused question, or raise the limit with "
+                "%llm --chain-limit <N>."
             )
-            stream.flush()
             return
-        self._record_tokens(conversation, last_input, last_output)
+        self._record_tokens(conversation, last_input, last_output, display)
         self._resume_requests.clear()
 
     def _model_name(self, conversation) -> str:
@@ -327,7 +221,7 @@ class IpyllmMagics(Magics):
                 return str(value)
         return "model"
 
-    def _record_tokens(self, conversation, input_tokens: int, output_tokens: int) -> None:
+    def _record_tokens(self, conversation, input_tokens, output_tokens, display) -> None:
         """Add this prompt's tokens to the per-model session totals and show them."""
         name = self._model_name(conversation)
         totals = self._token_usage.setdefault(
@@ -336,22 +230,20 @@ class IpyllmMagics(Magics):
         totals["in"] += input_tokens
         totals["out"] += output_tokens
         totals["prompts"] += 1
-        self._display_token_line(name, input_tokens, output_tokens)
+        self._display_token_line(name, input_tokens, output_tokens, display)
 
-    def _display_token_line(self, name: str, input_tokens: int, output_tokens: int) -> None:
-        """Print the per-prompt and per-model session token totals."""
+    def _display_token_line(self, name, input_tokens, output_tokens, display) -> None:
+        """Show the per-prompt and per-model session token and tool totals."""
         totals = self._token_usage[name]
         last = input_tokens + output_tokens
         total = totals["in"] + totals["out"]
         line = (
             f"tokens · last prompt: {last} ({input_tokens} in, {output_tokens} out) · "
             f"session: {total} ({totals['in']} in, {totals['out']} out) · "
+            f"tools: {display.tool_count} · "
             f"model: {name}"
         )
-        stream = sys.stdout
-        stream.write(_dim(line, _color_enabled(stream)))
-        stream.write("\n")
-        stream.flush()
+        display.note(line)
 
     def _print_token_totals(self) -> None:
         """Show the per-model token totals accumulated this session."""
@@ -410,6 +302,7 @@ class IpyllmMagics(Magics):
                 "%llm --debug on|off\n"
                 "%llm --skills\n"
                 "%llm --save FILE.py|off\n"
+                "%llm --trace FILE|off\n"
                 "%llm --resume FILE.py\n"
                 "%llm --chain-limit N\n"
                 "%llm --config\n"
@@ -434,6 +327,15 @@ class IpyllmMagics(Magics):
             else:
                 self._recorder.enable(args[1])
             return True
+        if command == "--trace" and len(args) == 2:
+            if args[1].lower() == "off":
+                self.set_trace(None)
+                print("Trace log off.")
+            else:
+                self.set_trace(args[1])
+                target = self._trace_file
+                print(f"Trace log on; model output and tool calls are appended to {target}.")
+            return True
         if command == "--resume" and len(args) == 2:
             self._resume_session(args[1])
             return True
@@ -455,12 +357,14 @@ class IpyllmMagics(Magics):
             model_id = self._model_id or self.model or "llm default"
             approval = self._current_approval_policy()
             save_path = self._recorder.save_path or "off"
+            trace_target = self._trace_file or "off"
             source = self._config_path or "defaults"
             print(
                 f"Model: {model_id}\n"
                 f"Require execution approval: {approval}\n"
                 f"Show execution tracebacks: {self.debug}\n"
                 f"Save session to: {save_path}\n"
+                f"Trace log: {trace_target}\n"
                 f"Chain limit: {self.chain_limit}\n"
                 f"Config file: {source}"
             )
@@ -534,6 +438,10 @@ class IpyllmMagics(Magics):
                 value = value.strip()
                 if value and value.lower() != "off":
                     self._recorder.enable(value)
+            elif key == "trace_file":
+                value = value.strip()
+                if value and value.lower() != "off":
+                    self.set_trace(value)
             elif key == "chain_limit":
                 limit = int(value)
                 if limit < 1:
@@ -562,6 +470,7 @@ class IpyllmMagics(Magics):
             "require_approval": "on" if self._current_approval_policy() else "off",
             "debug": "on" if self.debug else "off",
             "save_session": str(self._recorder.save_path or "off"),
+            "trace_file": str(self._trace_file or "off"),
             "chain_limit": str(self.chain_limit),
         }
         try:
@@ -634,10 +543,59 @@ class IpyllmMagics(Magics):
                     self.execute_code,
                 ],
                 before_call=self._before_tool_call,
-                after_call=_display_tool_result,
+                after_call=self._on_tool_result,
                 chain_limit=self.chain_limit,
             )
         return self._conversation
+
+    # --- trace log ------------------------------------------------------
+
+    def set_trace(self, value) -> None:
+        """Enable or disable the trace log.
+
+        ``value`` may be a file path (str or :class:`pathlib.Path`), any
+        file-like object with a ``write`` method (a ``StringIO``, a pty, ...),
+        or ``None``/``"off"`` to disable. The stream is written in append mode
+        so a diagnostic log accumulates across prompts.
+        """
+        if value is None or (isinstance(value, str) and value.strip().lower() in ("", "off")):
+            self._close_trace()
+            self._trace_file = None
+            self._trace_stream = None
+            return
+
+        if isinstance(value, (str, Path)):
+            # The handle is intentionally kept open across prompts and closed
+            # later by _close_trace, so it cannot be a context manager here.
+            stream = open(Path(value).expanduser(), "a", encoding="utf-8")  # noqa: SIM115
+            self._trace_owned = True
+        elif hasattr(value, "write"):
+            stream = value
+            self._trace_owned = False
+        else:
+            raise UsageError(
+                "Trace target must be a file path or a file-like object."
+            )
+        self._trace_file = value
+        self._trace_stream = stream
+
+    def _close_trace(self) -> None:
+        """Close the trace stream if we opened it ourselves."""
+        if self._trace_owned and self._trace_stream is not None:
+            try:
+                self._trace_stream.close()
+            except OSError:
+                pass
+        self._trace_owned = False
+
+    def _get_display(self) -> Display:
+        """Build the display for the current prompt, bound to the live stdout."""
+        return Display(stream=sys.stdout, trace_file=self._trace_stream)
+
+    def _on_tool_result(self, tool, tool_call, tool_result) -> None:
+        """``after_call`` callback: render the tool panel on the active display."""
+        display = self._active_display or self._get_display()
+        display.tool_result(tool, tool_call, tool_result)
 
     def _invalidate_conversation(self) -> None:
         self._conversation = None
