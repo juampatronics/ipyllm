@@ -21,11 +21,16 @@ trailing ``/``) so paths can be assembled one tab at a time.
 Typing ``@@`` instead triggers a fuzzy search over the whole current
 directory tree (via ``rapidfuzz``); the chosen match replaces the ``@@``
 trigger and the loose query with a single ``@`` reference.
+
+Inside a ``%llm``/``%%llm`` prompt, a bare word is fuzzy-matched against the
+shell's visible variables (``rapidfuzz``), so a partially typed name completes
+to the session symbol it most resembles.
 """
 
 import os
 import re
 
+from IPython import get_ipython
 from rapidfuzz import fuzz, process, utils
 
 
@@ -230,22 +235,103 @@ class FuzzyFileMatcher:
 fuzzy_file_matcher = FuzzyFileMatcher()
 
 
+# A line-magic or cell-magic ``llm`` invocation as the first line of the
+# buffer; the ``(\s|$)`` keeps ``%%llmsomething`` from matching.
+_PROMPT_TRIGGER = re.compile(r"^\s*%%?llm(\s|$)")
+# The run of non-whitespace characters directly before the cursor.
+_CURRENT_WORD = re.compile(r"\S+$")
+
+
+def _symbol_search(query: str, limit: int, symbols: list[str]) -> list[str]:
+    """Fuzzy-match ``query`` against ``symbols``; best match first."""
+    if not symbols:
+        return []
+    hits = process.extract(
+        query,
+        symbols,
+        scorer=fuzz.WRatio,
+        processor=utils.default_process,
+        limit=limit,
+        score_cutoff=_SCORE_CUTOFF,
+    )
+    return [symbols[i] for _, _score, i in hits]
+
+
+class SymbolMatcher:
+    """An IPython completion matcher (API v2) for session symbols.
+
+    A no-op unless the first line of the buffer is a ``%llm``/``%%llm``
+    prompt and the word under the cursor is a bare fragment that does not
+    start with ``@`` (``@``/``@@`` file references are owned by the file
+    matchers). In that case the word is fuzzy-matched against the shell's
+    visible names; private and dunder names (those starting with an
+    underscore) are excluded.
+    """
+
+    matcher_api_version = 2
+    matcher_identifier = "ipyllm.symbol_matcher"
+
+    def __init__(self) -> None:
+        # _get_matcher_id falls back to ``__qualname__`` when reading the id,
+        # which is evaluated eagerly; provide it so instances resolve cleanly.
+        self.__qualname__ = "ipyllm.completer.SymbolMatcher"
+
+    def __call__(self, context) -> dict:
+        full_text = getattr(context, "full_text", None) or context.text_until_cursor
+        first_line = full_text.split("\n", 1)[0]
+        if not _PROMPT_TRIGGER.match(first_line):
+            return self._result([])
+
+        match = _CURRENT_WORD.search(context.text_until_cursor)
+        word = match.group() if match else ""
+        if not word or word.startswith("@"):
+            return self._result([])  # defer to the ``@``/``@@`` file matchers
+
+        shell = get_ipython()
+        if shell is None:
+            return self._result([])
+        symbols = [
+            name
+            for name in shell.user_ns
+            if isinstance(name, str) and not name.startswith("_")
+        ]
+
+        limit = context.limit or _DEFAULT_LIMIT
+        hits = _symbol_search(word, limit, symbols)
+        completions = [_completion(name, "namespace") for name in hits]
+        return self._result(completions, matched_fragment=word)
+
+    @staticmethod
+    def _result(completions: list, matched_fragment: str | None = None) -> dict:
+        result = {
+            "completions": completions,
+            "suppress": bool(completions),
+            "ordered": True,
+        }
+        if matched_fragment is not None:
+            result["matched_fragment"] = matched_fragment
+        return result
+
+
+symbol_matcher = SymbolMatcher()
+
+
 def install_completer(shell) -> None:
-    """Register the ``@`` and ``@@`` file matchers on ``shell``'s completer."""
+    """Register the ``@``/``@@`` file and ``%llm`` symbol matchers on ``shell``."""
     completer = getattr(shell, "Completer", None)
     if completer is None:
         return
-    for matcher in (at_file_matcher, fuzzy_file_matcher):
+    for matcher in (at_file_matcher, fuzzy_file_matcher, symbol_matcher):
         if matcher not in completer.custom_matchers:
             completer.custom_matchers.append(matcher)
 
 
 def uninstall_completer(shell) -> None:
-    """Remove the ``@`` and ``@@`` file matchers from ``shell``, if present."""
+    """Remove the ipyllm matchers from ``shell``, if present."""
     completer = getattr(shell, "Completer", None)
     if completer is None:
         return
-    for matcher in (at_file_matcher, fuzzy_file_matcher):
+    for matcher in (at_file_matcher, fuzzy_file_matcher, symbol_matcher):
         try:
             completer.custom_matchers.remove(matcher)
         except ValueError:

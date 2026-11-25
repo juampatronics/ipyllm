@@ -276,6 +276,38 @@ with a clear error.
     for media) is included in the request to the model. Review the files and
     the provider's data handling before referencing sensitive ones.
 
+## Complete variable names in a prompt
+
+While you are writing a `%llm` or `%%llm` prompt, you can autocomplete the
+variables that are live in your session. Type part of a name and press TAB —
+the fragment is fuzzy-matched against the visible names of the shell (via
+`rapidfuzz`, the same scoring as the `@@` file search) and the best matches
+are offered:
+
+```ipython
+%llm Explain cust<TAB> and what it is used for.
+# -> %llm Explain customer_data and what it is used for.
+```
+
+Completion works on **any line** of a `%%llm` cell, not just the first:
+
+```ipython
+%%llm
+Plot cust<TAB> with matplotlib.
+# ->
+%%llm
+Plot customer_data with matplotlib.
+```
+
+Names that start with an underscore (private and dunder names such as
+`_helper` or `__name__`) are excluded. A word you are not trying to complete
+simply yields no matches, and a word you start with `@` is left to the `@` /
+`@@` file matchers above, so the two never fight over the same word.
+
+The completed name is inserted as plain text in the prompt; it is not sent to
+the model as a reference, so `list_variables` and the other tools still see the
+live value.
+
 ## Reading the model's work
 
 As a prompt is processed, `ipyllm` renders the model's activity so you can see
