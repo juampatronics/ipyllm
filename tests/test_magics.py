@@ -479,6 +479,26 @@ class IpyllmMagicsTests(unittest.TestCase):
         self.assertNotIn("Traceback", output)
         self.assertEqual(self.magics._token_usage, {})
 
+    def test_nested_llm_during_active_request_is_rejected(self):
+        conversation = self.magics._get_conversation()
+        outer = self  # the test case; the fake's own `self` can't reach it
+
+        class ReentersDuringRun:
+            def stream_events(self):
+                yield SimpleNamespace(type="text", chunk="outer work")
+                # Model-executed code calling %llm again must be rejected.
+                with outer.assertRaises(UsageError) as ctx:
+                    outer.magics.llm("nested request")
+                outer.assertIn("already in progress", str(ctx.exception))
+
+        conversation.chain = lambda *args, **kwargs: ReentersDuringRun()
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.magics.llm("outer request")
+        self.assertIn("outer work", stdout.getvalue())
+        # The busy flag must be released once the outer request completes.
+        self.assertFalse(self.magics._busy)
+
     def test_tokens_command_lists_per_model_totals(self):
         conversation = self.magics._get_conversation()
         conversation.next_tokens = (10, 5)
