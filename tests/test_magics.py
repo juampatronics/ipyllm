@@ -174,6 +174,21 @@ class IpyllmMagicsTests(unittest.TestCase):
         self.assertNotIn("ValueError", stdout.getvalue())
         self.assertNotIn("ValueError", stderr.getvalue())
 
+    def test_execution_error_includes_bounded_traceback_tail(self):
+        stdout = StringIO()
+        stderr = StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            response = self.magics.execute_code("def f(x):\n    return x[5]\nf([1, 2])")
+
+        self.assertIn("Execution failed: IndexError", response)
+        # The model gets the fault's location (frame + line), not just the message.
+        self.assertIn("Traceback", response)
+        self.assertIn("in f", response)
+        self.assertIn("return x[5]", response)
+        # The signal stays bounded and is routed to the model, not the terminal.
+        self.assertLessEqual(len(response), 3000)
+        self.assertNotIn("IndexError", stdout.getvalue() + stderr.getvalue())
+
     def test_debug_mode_displays_execution_tracebacks(self):
         self.magics.debug = True
         stdout = StringIO()

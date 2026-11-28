@@ -16,6 +16,7 @@ import builtins
 import re
 import shlex
 import sys
+import traceback
 from itertools import islice
 from pathlib import Path
 
@@ -188,6 +189,34 @@ def _diagnose_provider_error(exc: BaseException) -> str:
         f"Model request failed: {exc.__class__.__name__}: {exc}. If this "
         "persists, check the server with `ollama list` and the model ID with "
         "`%llm --config`."
+    )
+
+# Bounded traceback tail handed to the model when execute_code fails.
+_EXEC_ERROR_TAIL_CHARS = 2_000
+
+
+def _execution_failure_report(error: BaseException, limit: int = _EXEC_ERROR_TAIL_CHARS) -> str:
+    """A bounded failure report for the model: the exception plus a traceback
+    tail.
+
+    The tail keeps the exception line (always last) and the most recent
+    frames — the ones that localize the fault, with line numbers and the
+    offending source line — while dropping the older frames that only
+    describe the call path into the code (including the IPython machinery
+    that runs it). The bare exception is returned when no traceback exists.
+    """
+    head = f"Execution failed: {type(error).__name__}: {error}"
+    tb = error.__traceback__
+    if tb is None:
+        return head
+    text = "".join(traceback.format_exception(type(error), error, tb))
+    if len(text) <= limit:
+        return f"{head}\n{text}"
+    omitted = len(text) - limit
+    return (
+        f"{head}\n"
+        f"... ({omitted} characters of earlier frames omitted) ...\n"
+        f"{text[-limit:]}"
     )
 
 
@@ -842,7 +871,7 @@ get tailored output; anything else falls back to a bounded repr."""
                 shell.showtraceback = showtraceback
         error = result.error_before_exec or result.error_in_exec
         if error is not None:
-            return f"Execution failed: {type(error).__name__}: {error}"
+            return _execution_failure_report(error)
         return "Execution completed successfully."
 
     def reset(self) -> None:
