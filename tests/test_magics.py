@@ -441,6 +441,44 @@ class IpyllmMagicsTests(unittest.TestCase):
             with redirect_stdout(StringIO()):
                 self.magics.llm("prompt")
 
+    def test_provider_connection_error_shows_targeted_diagnostic(self):
+        conversation = self.magics._get_conversation()
+
+        class DownResponse:
+            def stream_events(self):
+                yield SimpleNamespace(type="text", chunk="partial")
+                raise ConnectionError("Failed to connect to Ollama.")
+
+        conversation.chain = lambda *args, **kwargs: DownResponse()
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.magics.llm("prompt")
+        output = stdout.getvalue()
+        self.assertIn("Cannot reach the model server", output)
+        self.assertIn("ollama serve", output)
+        self.assertNotIn("Traceback", output)
+        self.assertEqual(self.magics._token_usage, {})
+
+    def test_provider_not_found_error_shows_model_hint(self):
+        from ollama import ResponseError
+
+        conversation = self.magics._get_conversation()
+
+        class NotFoundResponse:
+            def stream_events(self):
+                yield SimpleNamespace(type="text", chunk="partial")
+                raise ResponseError("model 'nope' not found", 404)
+
+        conversation.chain = lambda *args, **kwargs: NotFoundResponse()
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.magics.llm("prompt")
+        output = stdout.getvalue()
+        self.assertIn("Model not found", output)
+        self.assertIn("ollama list", output)
+        self.assertNotIn("Traceback", output)
+        self.assertEqual(self.magics._token_usage, {})
+
     def test_tokens_command_lists_per_model_totals(self):
         conversation = self.magics._get_conversation()
         conversation.next_tokens = (10, 5)

@@ -83,6 +83,13 @@ class Display:
         if self._trace is not None:
             self._trace.print(text, markup=False, highlight=False)
 
+    def error(self, text: str) -> None:
+        """Show a diagnostic or failure, prominent in the terminal and
+        verbatim in the trace log (unlike :meth:`note`, which is dimmed)."""
+        self._console.print(text, style="bold red", markup=False, highlight=False)
+        if self._trace is not None:
+            self._trace.print(text, markup=False, highlight=False)
+
     # --- model output ---------------------------------------------------
 
     def response(self, response) -> tuple[int, int]:

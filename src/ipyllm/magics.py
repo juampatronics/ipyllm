@@ -39,6 +39,26 @@ from .recorder import SessionRecorder
 from .resources import parse_resources
 from .skills import MAX_SKILL_CHARS, Skill, SkillCatalog, SkillError, discover_skills
 
+# Provider/network failure types, collected tolerantly so ipyllm keeps working
+# with any llm backend and degrades gracefully if a provider package is absent.
+# ``llm`` is a hard dependency; ``httpx`` and ``ollama`` are the ollama
+# backend's transport and are optional.
+from llm.errors import ModelError as _LlmModelError
+from llm.errors import NeedsKeyException as _LlmNeedsKey
+
+try:
+    import httpx as _httpx
+except ImportError:  # provider transport not installed
+    _httpx = None
+try:
+    from ollama import ResponseError as _OllamaResponseError
+except ImportError:  # ollama backend not installed
+    _OllamaResponseError = None
+try:
+    from llm import UnknownModelError as _LlmUnknownModel
+except ImportError:  # older llm layout without this symbol
+    _LlmUnknownModel = None
+
 _SYSTEM_PROMPT = """\
 You are an assistant in an active IPython session.
 Use list_variables to see available names and types, and describe_object to
@@ -69,6 +89,106 @@ _HIDDEN_NAMES = {
     "quit",
 }
 _SKILL_SELECTOR = re.compile(r"^/([^\s]+)(?:\s+|$)")
+
+# --- Error handling -------------------------------------------------------
+
+# The ``llm`` library signals a hit chain limit with a bare ``ValueError``
+# (``models.py``: ``raise ValueError("Chain limit of {n} exceeded.")``) and has
+# no dedicated type. Recognize it by its stable semantic token rather than an
+# anchored prefix match, so a rewording of the surrounding text does not break
+# the friendly handling; a genuine ``ValueError`` from elsewhere will not carry
+# the token.
+_CHAIN_LIMIT_RE = re.compile(r"chain limit", re.IGNORECASE)
+
+
+def _is_chain_limit_error(exc: BaseException) -> bool:
+    """Whether ``exc`` is the ``llm`` library's chain-limit signal."""
+    return isinstance(exc, ValueError) and _CHAIN_LIMIT_RE.search(str(exc)) is not None
+
+
+def _provider_error_types() -> tuple[type, ...]:
+    """The provider/network failure types to catch, minus unavailable ones.
+
+    ``NeedsKeyException`` is a ``ModelError`` and ``httpx``'s transport errors
+    all derive from ``httpx.HTTPError``, so each base is listed once.
+    """
+    types: list[type] = [ConnectionError]
+    if _httpx is not None:
+        types.append(_httpx.HTTPError)
+    if _OllamaResponseError is not None:
+        types.append(_OllamaResponseError)
+    if _LlmUnknownModel is not None:
+        types.append(_LlmUnknownModel)
+    types.append(_LlmModelError)  # also covers NeedsKeyException
+    return tuple(types)
+
+
+_PROVIDER_ERRORS = _provider_error_types()
+
+
+def _diagnose_provider_error(exc: BaseException) -> str:
+    """Map a provider/network failure to a targeted, actionable diagnostic.
+
+    The check order is most-specific first: timeouts, then ollama HTTP-status
+    errors (advice keyed off the status code), then generic transport and
+    connection failures, then the ``llm`` library's model-level errors.
+    """
+    if _httpx is not None and isinstance(exc, _httpx.TimeoutException):
+        return (
+            "The model request timed out. The server may be busy, still loading "
+            "the model, or generating slowly. Try again, or check the server is "
+            "not overloaded."
+        )
+    if _OllamaResponseError is not None and isinstance(exc, _OllamaResponseError):
+        status = getattr(exc, "status_code", None)
+        if status is None or status <= 0:
+            status = None
+        detail = getattr(exc, "error", None) or str(exc)
+        if status == 404:
+            return (
+                f"{detail} Model not found. List models with `ollama list`, then "
+                "select one with `%llm --model <id>`."
+            )
+        if status == 413:
+            return (
+                f"{detail} Request too large (likely a context overflow). Reduce "
+                "the input or raise the model's context window."
+            )
+        if status == 429:
+            return (
+                f"{detail} The server is rate-limiting. Wait a moment and retry."
+            )
+        if status is not None and status >= 500:
+            return (
+                f"{detail} The model server hit an internal error "
+                f"(HTTP {status}). Check the Ollama logs for details."
+            )
+        if status is not None:
+            return f"{detail} The model server returned HTTP {status}."
+        return f"{detail} The model server returned an error."
+    if (
+        (_httpx is not None and isinstance(exc, _httpx.HTTPError))
+        or isinstance(exc, ConnectionError)
+    ):
+        return (
+            "Cannot reach the model server. Is it running and accessible? Start "
+            "Ollama with `ollama serve`, then verify the model with `ollama list`."
+        )
+    if isinstance(exc, _LlmNeedsKey):
+        return (
+            "The model requires an API key that is not configured. Set it in "
+            "your environment (for example `export OPENAI_API_KEY=...`) and retry."
+        )
+    if _LlmUnknownModel is not None and isinstance(exc, _LlmUnknownModel):
+        return (
+            "Model not found. List models with `ollama list` or `llm list`, then "
+            "select one with `%llm --model <id>`."
+        )
+    return (
+        f"Model request failed: {exc.__class__.__name__}: {exc}. If this "
+        "persists, check the server with `ollama list` and the model ID with "
+        "`%llm --config`."
+    )
 
 
 # Readable output (model text, tool-call panels, trace log) lives in
@@ -170,7 +290,6 @@ class IpyllmMagics(Magics):
         self._recorder.record_request(prompt)
         skill, instructions, prompt = self._select_skill(prompt)
         prompt, resource_fragments, attachments = self._parse_resources(prompt)
-        conversation = self._get_conversation()
         contextual_prompt = (
             "Available user variables (names and Python types only):\n"
             f"{self._namespace_context()}\n\n"
@@ -191,6 +310,7 @@ class IpyllmMagics(Magics):
         display = self._get_display()
         self._active_display = display
         try:
+            conversation = self._get_conversation()
             response = conversation.chain(
                 contextual_prompt,
                 system=_SYSTEM_PROMPT,
@@ -200,7 +320,7 @@ class IpyllmMagics(Magics):
             )
             last_input, last_output = _display_response(response, display)
         except ValueError as exc:
-            if not str(exc).startswith("Chain limit of "):
+            if not _is_chain_limit_error(exc):
                 raise
             display.note(
                 "Chain limit reached: the model used all "
@@ -208,6 +328,9 @@ class IpyllmMagics(Magics):
                 "answer. Ask a more focused question, or raise the limit with "
                 "%llm --chain-limit <N>."
             )
+            return
+        except _PROVIDER_ERRORS as exc:
+            display.error(_diagnose_provider_error(exc))
             return
         self._record_tokens(conversation, last_input, last_output, display)
         self._resume_requests.clear()
