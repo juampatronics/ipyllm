@@ -1,6 +1,6 @@
 [project]
 name = "ipyllm"
-version = "0.7.1"
+version = "0.7.2"
 description = "Interact with LLM models from your IPython REPL"
 readme = "README.md"
 license-files = ["LICENSE"]
