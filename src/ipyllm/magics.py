@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import builtins
+import functools
 import re
 import shlex
 import sys
@@ -36,6 +37,12 @@ from .config import (
 from .diagnostics import DiagnosticRunner
 from .display import Display, _display_response, _display_tool_result  # noqa: F401
 from .inspectors import describe_object as _describe_object
+from .outcomes import (
+    EXECUTION_FAILED,
+    INTERNAL_ERROR,
+    RESOURCE_MISSING,
+    ToolOutcome,
+)
 from .recorder import SessionRecorder
 from .resources import parse_resources
 from .skills import MAX_SKILL_CHARS, Skill, SkillCatalog, SkillError, discover_skills
@@ -191,33 +198,62 @@ def _diagnose_provider_error(exc: BaseException) -> str:
         "`%llm --config`."
     )
 
-# Bounded traceback tail handed to the model when execute_code fails.
+# Bounded traceback tail kept as the evidence of an execution failure.
 _EXEC_ERROR_TAIL_CHARS = 2_000
 
 
-def _execution_failure_report(error: BaseException, limit: int = _EXEC_ERROR_TAIL_CHARS) -> str:
-    """A bounded failure report for the model: the exception plus a traceback
-    tail.
+def _execution_traceback_tail(error: BaseException, limit: int = _EXEC_ERROR_TAIL_CHARS) -> str | None:
+    """A bounded traceback tail for the outcome's evidence.
 
     The tail keeps the exception line (always last) and the most recent
     frames — the ones that localize the fault, with line numbers and the
     offending source line — while dropping the older frames that only
     describe the call path into the code (including the IPython machinery
-    that runs it). The bare exception is returned when no traceback exists.
+    that runs it). ``None`` is returned when no traceback exists, so a bare
+    exception leaves the outcome's evidence empty.
     """
-    head = f"Execution failed: {type(error).__name__}: {error}"
     tb = error.__traceback__
     if tb is None:
-        return head
+        return None
     text = "".join(traceback.format_exception(type(error), error, tb))
     if len(text) <= limit:
-        return f"{head}\n{text}"
+        return text
     omitted = len(text) - limit
     return (
-        f"{head}\n"
         f"... ({omitted} characters of earlier frames omitted) ...\n"
         f"{text[-limit:]}"
     )
+
+
+def _tool(fn):
+    """Wrap a tool so every result becomes a :class:`ToolOutcome`.
+
+    A tool may return a plain string (treated as a success), a
+    :class:`ToolOutcome` (used as-is), or raise (converted to a structured
+    error). In every case the outcome is stashed on the instance for the
+    after-call display callback to render in its user-facing form, while the
+    model-facing string (``to_model``) is returned to the ``llm`` chain. This
+    replaces the library's bare ``Error: ...`` conversion with a stable
+    category, a concrete next step, and a retry hint.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        self._last_outcome = None  # drop any stale outcome before this call
+        try:
+            result = fn(self, *args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - a tool must not crash the chain
+            outcome = ToolOutcome.from_exception(exc, tool_name=fn.__name__)
+        else:
+            outcome = (
+                result
+                if isinstance(result, ToolOutcome)
+                else ToolOutcome.success(result if isinstance(result, str) else str(result))
+            )
+        self._last_outcome = outcome
+        return outcome.to_model()
+
+    return wrapper
 
 
 # Readable output (model text, tool-call panels, trace log) lives in
@@ -278,6 +314,7 @@ class IpyllmMagics(Magics):
         self._trace_stream = None  # opened file object for the trace, or None
         self._trace_owned = False  # whether we opened the trace stream ourselves
         self._active_display: Display | None = None
+        self._last_outcome: ToolOutcome | None = None  # stashed for the after-call display
         self._busy = False
         self._apply_config_file()
 
@@ -756,9 +793,15 @@ class IpyllmMagics(Magics):
         return Display(stream=sys.stdout, trace_file=self._trace_stream)
 
     def _on_tool_result(self, tool, tool_call, tool_result) -> None:
-        """``after_call`` callback: render the tool panel on the active display."""
+        """``after_call`` callback: render the tool panel on the active display.
+
+        The panel shows the outcome's readable user form when the tool produced
+        one; otherwise it falls back to the raw output/exception.
+        """
         display = self._active_display or self._get_display()
-        display.tool_result(tool, tool_call, tool_result)
+        outcome = self._last_outcome
+        self._last_outcome = None
+        display.tool_result(tool, tool_call, tool_result, outcome=outcome)
 
     def _invalidate_conversation(self) -> None:
         self._conversation = None
@@ -811,10 +854,12 @@ class IpyllmMagics(Magics):
                 break
         return "\n".join(variables) if variables else "(no public variables)"
 
+    @_tool
     def list_variables(self) -> str:
         """List visible user variable names and types without their values."""
         return self._namespace_context()
 
+    @_tool
     def describe_object(self, name: str, detail: str = "summary") -> str:
         """Return bounded, type-specific metadata for one named user variable.
 Set detail to summary (default), detail, or full for progressively more:
@@ -824,17 +869,32 @@ or source. NumPy, pandas, torch, matplotlib, scikit-learn and functions
 get tailored output; anything else falls back to a bounded repr."""
         shell = self._get_shell()
         if name not in shell.user_ns or name.startswith("_"):
-            return f"No visible user variable named {name!r}."
+            return ToolOutcome.error(
+                code=RESOURCE_MISSING,
+                summary=f"No visible user variable named {name!r}.",
+                next_step=(
+                    "List visible names with list_variables, then describe one "
+                    "of them."
+                ),
+            )
 
         value = shell.user_ns[name]
         return _describe_object(value, detail)
 
+    @_tool
     def get_history(self, rangestr: str = "") -> str:
         """Return bounded IPython input history; optionally pass an IPython range."""
         shell = self._get_shell()
         history = shell.history_manager
         if history is None:
-            raise RuntimeError("IPython history is unavailable in this session.")
+            return ToolOutcome.error(
+                code=INTERNAL_ERROR,
+                summary="IPython history is unavailable in this session.",
+                next_step=(
+                    "Run some code first, or omit the range to fetch the most "
+                    "recent entries once history exists."
+                ),
+            )
         if rangestr.strip():
             entries = history.get_range_by_str(rangestr, raw=True)
         else:
@@ -856,6 +916,7 @@ get tailored output; anything else falls back to a bounded repr."""
             result = "(earlier history truncated)\n" + result
         return result
 
+    @_tool
     def execute_code(self, code: str) -> str:
         """Execute Python code in the currently running IPython session."""
         self._recorder.record_executed_code(code)
@@ -871,7 +932,16 @@ get tailored output; anything else falls back to a bounded repr."""
                 shell.showtraceback = showtraceback
         error = result.error_before_exec or result.error_in_exec
         if error is not None:
-            return _execution_failure_report(error)
+            return ToolOutcome.error(
+                code=EXECUTION_FAILED,
+                summary=f"Execution failed: {type(error).__name__}: {error}",
+                evidence=_execution_traceback_tail(error),
+                next_step=(
+                    "Read the traceback, fix the code, and call execute_code "
+                    "again."
+                ),
+                retryable=False,
+            )
         return "Execution completed successfully."
 
     def reset(self) -> None:

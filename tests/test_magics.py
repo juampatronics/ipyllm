@@ -30,6 +30,14 @@ from IPython.core.interactiveshell import InteractiveShell
 from ipyllm import load_ipython_extension, unload_ipython_extension
 from ipyllm.diagnostics import _truncate_command_output
 from ipyllm.magics import IpyllmMagics, _display_response, _display_tool_result
+from ipyllm.outcomes import (
+    EXECUTION_FAILED,
+    INTERNAL_ERROR,
+    INVALID_ARGUMENT,
+    OK,
+    RESOURCE_MISSING,
+    ToolOutcome,
+)
 from ipyllm.recorder import _read_saved_requests
 
 
@@ -1247,6 +1255,148 @@ class AtReferenceTests(unittest.TestCase):
         self.assertIn("[file: alpha.py]", conversation.prompt)
         self.assertIn("what do you think of this plan?", conversation.prompt)
         self.assertIn("alpha = 1", conversation.fragments[0])
+
+
+class ToolOutcomeRenderingTests(unittest.TestCase):
+    """Cover the ToolOutcome shape and its two renderings (model vs. user)."""
+
+    def test_success_to_model_is_plain_summary(self):
+        outcome = ToolOutcome.success("Execution completed successfully.")
+        self.assertEqual(outcome.to_model(), "Execution completed successfully.")
+
+    def test_error_to_model_keeps_stable_field_order(self):
+        outcome = ToolOutcome.error(
+            code=EXECUTION_FAILED,
+            summary="Execution failed: ValueError: broken",
+            evidence="Traceback (most recent call last):\n  File 'x'\nValueError: broken",
+            next_step="Read the traceback, fix the code, and call execute_code again.",
+            retryable=False,
+        )
+        lines = outcome.to_model().splitlines()
+        self.assertEqual(lines[0], "Execution failed: ValueError: broken")
+        self.assertEqual(lines[1], "code: execution_failed")
+        self.assertEqual(lines[2], "Traceback (most recent call last):")
+        self.assertIn("next: Read the traceback, fix the code, and call execute_code again.", lines)
+        self.assertEqual(lines[-1], "retryable: no")
+
+    def test_error_to_user_is_readable(self):
+        outcome = ToolOutcome.error(
+            code=EXECUTION_FAILED,
+            summary="Execution failed: ValueError: broken",
+            evidence="line one\nline two",
+            next_step="Fix the code and retry.",
+        )
+        text = outcome.to_user()
+        self.assertIn("Execution failed: ValueError: broken", text)
+        self.assertIn("    line one", text)  # evidence indented
+        self.assertIn("Next: Fix the code and retry.", text)
+
+    def test_resource_missing_omits_evidence(self):
+        outcome = ToolOutcome.error(
+            code=RESOURCE_MISSING,
+            summary="No visible user variable named 'x'.",
+            next_step="List visible names with list_variables.",
+        )
+        # No traceback or raw dump leaks into either form for a non-execution error.
+        self.assertNotIn("Traceback", outcome.to_model())
+        self.assertNotIn("Traceback", outcome.to_user())
+        self.assertIn("code: resource_missing", outcome.to_model())
+
+    def test_from_exception_classifies_and_sets_retryable(self):
+        self.assertEqual(
+            ToolOutcome.from_exception(KeyError("x"), "describe_object").code,
+            RESOURCE_MISSING,
+        )
+        self.assertEqual(
+            ToolOutcome.from_exception(ValueError("bad"), "get_history").code,
+            INVALID_ARGUMENT,
+        )
+        conn = ToolOutcome.from_exception(ConnectionError("no"), "execute_code")
+        self.assertEqual(conn.code, EXECUTION_FAILED)
+        self.assertTrue(conn.retryable)  # transient -> retrying is sensible
+        runtime = ToolOutcome.from_exception(RuntimeError("boom"), "list_variables")
+        self.assertEqual(runtime.code, INTERNAL_ERROR)
+        self.assertFalse(runtime.retryable)
+
+    def test_rejects_unknown_status(self):
+        with self.assertRaises(ValueError):
+            ToolOutcome(status="mystery", code=OK, summary="x")
+
+
+class ToolOutcomeIntegrationTests(unittest.TestCase):
+    """Cover tools routing failures through ToolOutcome and the panel rendering."""
+
+    def setUp(self):
+        self.shell = InteractiveShell.instance()
+        self.shell.user_ns["visible_test_value"] = [1, 2, 3]
+        self.magics = IpyllmMagics(self.shell)
+
+    def tearDown(self):
+        self.shell.user_ns.pop("visible_test_value", None)
+
+    def test_execute_code_failure_is_structured_and_stashed(self):
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            response = self.magics.execute_code("raise ValueError('broken')")
+
+        self.assertIn("Execution failed: ValueError: broken", response)
+        self.assertIn("code: execution_failed", response)
+        self.assertIn("retryable: no", response)
+        outcome = self.magics._last_outcome
+        self.assertIsNotNone(outcome)
+        self.assertEqual(outcome.code, EXECUTION_FAILED)
+        self.assertFalse(outcome.retryable)
+
+    def test_execute_code_failure_panel_shows_user_form(self):
+        self.magics.execute_code("raise ValueError('broken')")
+        outcome = self.magics._last_outcome
+        self.assertIsNotNone(outcome)
+
+        tool_call = SimpleNamespace(name="execute_code", arguments={"code": "raise ValueError('broken')"})
+        tool_result = SimpleNamespace(output=self.magics._last_outcome and outcome.to_model())
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.magics._on_tool_result(None, tool_call, tool_result)
+
+        panel = stdout.getvalue()
+        # The readable user form (marker + next step) is shown, not the raw model string.
+        self.assertIn("Execution failed: ValueError: broken", panel)
+        self.assertIn("Next: Read the traceback", panel)
+        # The panel consumed the stashed outcome.
+        self.assertIsNone(self.magics._last_outcome)
+
+    def test_tool_exception_becomes_structured_outcome(self):
+        with patch.object(IpyllmMagics, "_get_shell", side_effect=RuntimeError("shell gone")):
+            response = self.magics.describe_object("visible_test_value")
+
+        self.assertIn("describe_object failed: RuntimeError: shell gone", response)
+        self.assertIn("code: internal_error", response)
+        self.assertIn("retryable: no", response)
+        self.assertEqual(self.magics._last_outcome.code, INTERNAL_ERROR)
+
+    def test_display_renders_outcome_user_form(self):
+        outcome = ToolOutcome.error(
+            code=EXECUTION_FAILED,
+            summary="Execution failed: ValueError: broken",
+            next_step="Fix the code and retry.",
+        )
+        tool_call = SimpleNamespace(name="execute_code")
+        tool_result = SimpleNamespace(output=outcome.to_model())
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            _display_tool_result(None, tool_call, tool_result, outcome=outcome)
+
+        panel = stdout.getvalue()
+        self.assertIn("Execution failed: ValueError: broken", panel)
+        self.assertIn("Next: Fix the code and retry.", panel)
+
+    def test_display_falls_back_without_outcome(self):
+        tool_call = SimpleNamespace(name="get_history")
+        tool_result = SimpleNamespace(output="raw output text")
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            _display_tool_result(None, tool_call, tool_result)
+        self.assertIn("raw output text", stdout.getvalue())
 
 
 if __name__ == "__main__":

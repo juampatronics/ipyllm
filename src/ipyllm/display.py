@@ -168,11 +168,14 @@ class Display:
 
     # --- tool calls -----------------------------------------------------
 
-    def tool_result(self, tool, tool_call, tool_result) -> None:
+    def tool_result(self, tool, tool_call, tool_result, outcome=None) -> None:
         """Render one tool call as a bordered panel: input, a rule, output.
 
         Wired in as the ``after_call`` callback so the panel appears between
-        the answer text that precedes and follows the call.
+        the answer text that precedes and follows the call. When the tool
+        produced a :class:`~ipyllm.outcomes.ToolOutcome`, its readable
+        user-facing form is shown; otherwise the raw output (and any
+        exception) is shown, preserving the pre-outcome rendering.
         """
         self.tool_count += 1
         name = self._tool_name(tool, tool_call)
@@ -181,7 +184,7 @@ class Display:
             arguments = {}
         output = str(getattr(tool_result, "output", "") or "")
         exception = getattr(tool_result, "exception", None)
-        panel = Panel(self._tool_body(name, arguments, output, exception),
+        panel = Panel(self._tool_body(name, arguments, output, exception, outcome),
                       title=name, border_style=_TOOL_BORDER, expand=False)
         self._emit(panel)
 
@@ -192,8 +195,13 @@ class Display:
             return str(name)
         return str(getattr(tool, "name", None) or "tool")
 
-    def _tool_body(self, name, arguments, output, exception):
+    def _tool_body(self, name, arguments, output, exception, outcome=None):
         parts = [self._input_renderable(name, arguments), Rule()]
+        if outcome is not None:
+            # A structured outcome: show its readable user form, which already
+            # carries the bounded evidence and a next step.
+            parts.append(Text(outcome.to_user()))
+            return Group(*parts)
         if exception is not None:
             parts.append(
                 Text(f"error: {type(exception).__name__}: {exception}", style="bold red")
@@ -201,7 +209,7 @@ class Display:
         if output:
             parts.append(Text(output))
         else:
-            parts.append(Text("· no output", style="dim"))
+            parts.append(Text("\u00b7 no output", style="dim"))
         return Group(*parts)
 
     def _input_renderable(self, name, arguments):
@@ -233,5 +241,6 @@ def _display_response(response, display: Display | None = None) -> tuple[int, in
     return (display or Display()).response(response)
 
 
-def _display_tool_result(tool, tool_call, tool_result, display: Display | None = None) -> None:
-    (display or Display()).tool_result(tool, tool_call, tool_result)
+def _display_tool_result(tool, tool_call, tool_result, display: Display | None = None,
+                         outcome=None) -> None:
+    (display or Display()).tool_result(tool, tool_call, tool_result, outcome=outcome)
