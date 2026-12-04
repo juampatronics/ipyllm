@@ -37,6 +37,7 @@ from .config import (
 from .diagnostics import DiagnosticRunner
 from .display import Display, _display_response, _display_tool_result  # noqa: F401
 from .inspectors import describe_object as _describe_object
+from .logdb import log_db_path, open_log_database
 from .outcomes import (
     EXECUTION_FAILED,
     INTERNAL_ERROR,
@@ -316,6 +317,8 @@ class IpyllmMagics(Magics):
         self._active_display: Display | None = None
         self._last_outcome: ToolOutcome | None = None  # stashed for the after-call display
         self._busy = False
+        self._log_db = None  # lazily opened project log database
+        self._logging_enabled = True
         self._apply_config_file()
 
     @line_cell_magic
@@ -393,6 +396,7 @@ class IpyllmMagics(Magics):
                     attachments=attachments or None,
                     chain_limit=self.chain_limit,
                 )
+                self._attach_log_hook(response)
                 last_input, last_output = _display_response(response, display)
             except ValueError as exc:
                 if not _is_chain_limit_error(exc):
@@ -505,6 +509,8 @@ class IpyllmMagics(Magics):
                 "%llm --trace FILE|off\n"
                 "%llm --resume FILE.py\n"
                 "%llm --chain-limit N\n"
+                "%llm --log on|off\n"
+                "%llm --log-path\n"
                 "%llm --config\n"
                 "%llm --tokens\n"
                 "%llm --save-config [FILE]\n"
@@ -517,6 +523,19 @@ class IpyllmMagics(Magics):
                 "suggest how to fix it."
             )
             self._diagnostics.diagnose_last_error(diagnostic_request)
+            return True
+        if command == "--log" and len(args) == 2:
+            value = args[1].lower()
+            if value not in {"on", "off"}:
+                raise UsageError("Use `%llm --log on` or `%llm --log off`.")
+            self._logging_enabled = value == "on"
+            if self._logging_enabled:
+                print(f"Logging on; prompts and responses go to {log_db_path()}.")
+            else:
+                print("Logging off; prompts and responses are not saved.")
+            return True
+        if command == "--log-path" and len(args) == 1:
+            print(log_db_path())
             return True
         if command == "--skills" and len(args) == 1:
             self._print_skills()
@@ -558,6 +577,7 @@ class IpyllmMagics(Magics):
             approval = self._current_approval_policy()
             save_path = self._recorder.save_path or "off"
             trace_target = self._trace_file or "off"
+            log_state = "on" if self._logging_enabled else "off"
             source = self._config_path or "defaults"
             print(
                 f"Model: {model_id}\n"
@@ -565,6 +585,7 @@ class IpyllmMagics(Magics):
                 f"Show execution tracebacks: {self.debug}\n"
                 f"Save session to: {save_path}\n"
                 f"Trace log: {trace_target}\n"
+                f"Log database: {log_db_path()} ({log_state})\n"
                 f"Chain limit: {self.chain_limit}\n"
                 f"Config file: {source}"
             )
@@ -601,6 +622,7 @@ class IpyllmMagics(Magics):
             "`%llm --debug on|off`, "
             "`%llm --skills`, `%llm --save FILE.py|off`, "
             "`%llm --resume FILE.py`, `%llm --chain-limit N`, "
+            "`%llm --log on|off`, `%llm --log-path`, "
             "`%llm --config`, `%llm --tokens`, `%llm --save-config [FILE]`, `%llm --reset`."
         )
 
@@ -642,6 +664,8 @@ class IpyllmMagics(Magics):
                 value = value.strip()
                 if value and value.lower() != "off":
                     self.set_trace(value)
+            elif key == "log":
+                self._logging_enabled = parse_bool(value, key)
             elif key == "chain_limit":
                 limit = int(value)
                 if limit < 1:
@@ -671,6 +695,7 @@ class IpyllmMagics(Magics):
             "debug": "on" if self.debug else "off",
             "save_session": str(self._recorder.save_path or "off"),
             "trace_file": str(self._trace_file or "off"),
+            "log": "on" if self._logging_enabled else "off",
             "chain_limit": str(self.chain_limit),
         }
         try:
@@ -747,6 +772,47 @@ class IpyllmMagics(Magics):
                 chain_limit=self.chain_limit,
             )
         return self._conversation
+
+    # --- log database ---------------------------------------------------
+
+    def _get_log_db(self):
+        """Lazily open the project log database (``<root>/.ipyllm/logs.db``)."""
+        if self._log_db is None:
+            self._log_db = open_log_database()
+        return self._log_db
+
+    def _attach_log_hook(self, response) -> None:
+        """Log every response of the chain to the project log database.
+
+        The callback runs inside the chain loop, so a failure must never
+        break the user's prompt: it is reported to stderr and the
+        conversation continues. Responses without the llm logging API (for
+        example test doubles) are left alone.
+        """
+        if not self._logging_enabled:
+            return
+        if not hasattr(response, "log_to_db"):
+            return
+
+        try:
+            db = self._get_log_db()
+        except Exception as exc:  # noqa: BLE001 - no git dir, unwritable root, ...
+            print(
+                f"Warning: cannot open the log database at {log_db_path()}: {exc}",
+                file=sys.stderr,
+            )
+            return
+
+        def log(response_):
+            try:
+                response_.log_to_db(db)
+            except Exception as exc:  # noqa: BLE001 - best-effort, never breaks the prompt
+                print(f"Warning: failed to log the response: {exc}", file=sys.stderr)
+
+        if hasattr(response, "on_response"):
+            response.on_response(log)
+        elif hasattr(response, "on_done"):
+            response.on_done(log)
 
     # --- trace log ------------------------------------------------------
 

@@ -11,3 +11,6 @@ startup/
 
 # Virtual environments
 .venv
+
+# ipyllm log database (project-local)
+.ipyllm/

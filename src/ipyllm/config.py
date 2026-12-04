@@ -25,6 +25,7 @@ CONFIG_KEYS = (
     "debug",
     "save_session",
     "trace_file",
+    "log",
     "chain_limit",
 )
 

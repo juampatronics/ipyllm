@@ -24,8 +24,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import llm
+import sqlite_utils
 from IPython.core.error import UsageError
 from IPython.core.interactiveshell import InteractiveShell
+from llm.migrations import migrate
 
 from ipyllm import load_ipython_extension, unload_ipython_extension
 from ipyllm.diagnostics import _truncate_command_output
@@ -97,6 +99,22 @@ class FakeModel:
     def conversation(self, **kwargs):
         self.created_conversation = FakeConversation(**kwargs)
         return self.created_conversation
+
+
+class FakeLoggableResponse(FakeResponse):
+    """A chain response carrying the llm logging API (per-round hook)."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.logged_to = None
+
+    def log_to_db(self, db):
+        self.logged_to = db
+
+    def on_response(self, callback):
+        # A real chain fires the callback as each round completes while the
+        # consumer drives it; the fake prompt completes immediately.
+        callback(self)
 
 
 @contextmanager
@@ -1397,6 +1415,106 @@ class ToolOutcomeIntegrationTests(unittest.TestCase):
         with redirect_stdout(stdout):
             _display_tool_result(None, tool_call, tool_result)
         self.assertIn("raw output text", stdout.getvalue())
+
+
+class LoggingTests(unittest.TestCase):
+    """Prompts and responses are logged to ``<project root>/.ipyllm/logs.db``."""
+
+    def setUp(self):
+        self.shell = InteractiveShell.instance()
+        self.magics = IpyllmMagics(self.shell)
+        self.fake_model = FakeModel()
+        self.model_patcher = patch(
+            "ipyllm.magics.llm.get_model", return_value=self.fake_model
+        )
+        self.model_patcher.start()
+        self.addCleanup(self.model_patcher.stop)
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = sqlite_utils.Database(Path(self.tmp.name) / "logs.db")
+        migrate(self.db)
+        self.db_patcher = patch(
+            "ipyllm.magics.open_log_database", return_value=self.db
+        )
+        self.db_patcher.start()
+        self.addCleanup(self.db_patcher.stop)
+
+    def _run_prompt_with(self, response):
+        stdout = StringIO()
+        with patch.object(FakeConversation, "chain", return_value=response), redirect_stdout(stdout):
+            self.magics.llm("Say hello")
+        return stdout.getvalue()
+
+    def test_logging_is_on_by_default(self):
+        self.assertTrue(self.magics._logging_enabled)
+
+    def test_responses_are_logged_to_the_project_database(self):
+        response = FakeLoggableResponse()
+        self._run_prompt_with(response)
+
+        self.assertIs(response.logged_to, self.db)
+        self.assertIs(self.magics._log_db, self.db)
+
+    def test_log_off_stops_logging_and_defers_opening(self):
+        self.magics._handle_command("--log off")
+        response = FakeLoggableResponse()
+        self._run_prompt_with(response)
+
+        self.assertIsNone(response.logged_to)
+        self.assertIsNone(self.magics._log_db)
+
+    def test_log_command_toggles_logging(self):
+        self.magics._handle_command("--log off")
+        self.assertFalse(self.magics._logging_enabled)
+        self.magics._handle_command("--log on")
+        self.assertTrue(self.magics._logging_enabled)
+
+    def test_log_command_validates_value(self):
+        with self.assertRaises(UsageError):
+            self.magics._handle_command("--log sometimes")
+
+    def test_log_failure_does_not_break_the_prompt(self):
+        class BrokenLoggingResponse(FakeLoggableResponse):
+            def log_to_db(self, db):
+                raise RuntimeError("disk on fire")
+
+        response = BrokenLoggingResponse()
+        stderr = StringIO()
+        with patch.object(FakeConversation, "chain", return_value=response), redirect_stderr(stderr):
+            self.magics.llm("Say hello")
+
+        self.assertIn("failed to log", stderr.getvalue())
+
+    def test_log_path_reports_the_project_database_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+            subdir = root / "src" / "pkg"
+            subdir.mkdir(parents=True)
+            old = Path.cwd()
+            os.chdir(subdir)
+            try:
+                stdout = StringIO()
+                with redirect_stdout(stdout):
+                    self.magics._handle_command("--log-path")
+            finally:
+                os.chdir(old)
+            self.assertEqual(
+                stdout.getvalue().strip(), str(root / ".ipyllm" / "logs.db")
+            )
+
+    def test_config_reports_log_state(self):
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.magics._handle_command("--config")
+        self.assertIn(".ipyllm/logs.db (on)", stdout.getvalue())
+
+        self.magics._handle_command("--log off")
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            self.magics._handle_command("--config")
+        self.assertIn(".ipyllm/logs.db (off)", stdout.getvalue())
 
 
 if __name__ == "__main__":

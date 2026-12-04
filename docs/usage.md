@@ -349,6 +349,39 @@ The trace is written in append mode so a session's log accumulates across
 prompts. Stop it with `%llm --trace off`, or set a default with the
 `trace_file` key in `.ipyllmrc`.
 
+## Logging prompts and responses
+
+For traceability and analysis, every prompt, model response, tool call, and
+the token usage of each round is logged by default to a SQLite database
+inside the project:
+
+```
+<project root>/.ipyllm/logs.db
+```
+
+The project root is the top level of the git repository containing the
+directory IPython was started in, so the log lives with the code it describes
+no matter where in the project you start IPython. The database uses the
+`llm` library's log format, so standard SQLite tooling (`sqlite-utils`,
+Datasette, plain SQL, ...) can query it.
+
+Show the active log location with:
+
+```ipython
+%llm --log-path
+# /home/juanpablo/projects/stock/.ipyllm/logs.db
+```
+
+Logging is on by default. Turn it off for a session, or persist the choice
+with the `log` key in `.ipyllmrc`:
+
+```ipython
+%llm --log off
+%llm --log on
+```
+
+`%llm --config` reports the log database and its on/off state.
+
 ## Commands
 
 | Command | Purpose |
@@ -365,6 +398,9 @@ prompts. Stop it with `%llm --trace off`, or set a default with the
 | `%llm --trace off` | Stop writing to the trace log. |
 | `%llm --resume FILE.py` | Execute a saved session in the current namespace and continue appending to it. |
 | `%llm --chain-limit N` | Set the maximum model/tool rounds per prompt (default: `10`). |
+| `%llm --log on` | Log prompts and responses to the project log database (the default). |
+| `%llm --log off` | Stop logging prompts and responses. |
+| `%llm --log-path` | Print the project log database path. |
 | `%llm --config` | Show the effective model and approval setting. |
 | `%llm --tokens` | Show per-model token totals for this session. |
 | `%llm --reset` | Clear the current conversation. |
@@ -467,6 +503,7 @@ require_approval = on
 debug = off
 save_session = off
 trace_file = off
+log = on
 chain_limit = 10
 ```
 
@@ -479,6 +516,7 @@ Recognized keys (all optional):
 | `debug` | Show IPython tracebacks for model-executed code. | `on` / `off` |
 | `save_session` | Session script to append to, or none. | a file path, `off`, or omit |
 | `trace_file` | Trace log for model output and tool calls, or none. | a file path, `off`, or omit |
+| `log` | Log prompts and responses to the project log database. | `on` / `off` |
 | `chain_limit` | Maximum model/tool rounds per prompt. | positive integer |
 
 The `[ipyllm]` header is optional (a flat `key = value` file also works). Keys
