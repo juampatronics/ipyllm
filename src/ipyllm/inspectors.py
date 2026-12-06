@@ -16,7 +16,10 @@
 
 The goal is a compact, structured description of a *live* object that does not
 grow with its size: a 10-million-row DataFrame must not become a 100 MB prompt.
-Every inspector returns short text and is size-independent by construction.
+Every inspector returns short text and is size-independent by construction —
+with one deliberate exception: for strings the text itself is the payload, so
+``detail``/``full`` window it through ``offset``/``max_chars`` and report the
+omitted count, keeping the full text reachable in successive bounded calls.
 
 Inspection is **progressive**. ``describe_object`` accepts a ``detail`` level:
 
@@ -27,6 +30,11 @@ Inspection is **progressive**. ``describe_object`` accepts a ``detail`` level:
   help flag outliers. Per-column work is bounded to a fixed number of columns.
 - ``full``: adds sample values, a small head preview, or the source code,
   depending on the type.
+
+Strings are the exception: ``detail`` or ``full`` returns the text itself in
+a window of at most ``max_chars`` characters starting at ``offset``; when the
+window ends before the text does, the result states how many characters were
+omitted and which ``offset`` continues.
 
 Optional scientific libraries (NumPy, pandas, PyTorch, scikit-learn,
 matplotlib) are imported lazily and only when an object of that type is
@@ -572,6 +580,35 @@ def _describe_scalar(obj, detail) -> str:
     return f"{type(obj).__name__}: {_preview(obj)}"
 
 
+def _describe_text(obj, detail, offset: int = 0, max_chars: int = 0) -> str:
+    """Paginated rendering of a string value; the text itself is the payload.
+
+    ``summary`` stays the cheap bounded preview. ``detail`` and ``full``
+    return the text in a window of ``max_chars`` characters starting at
+    ``offset`` (``max_chars <= 0`` selects the hard cap); a truncated window
+    reports the omitted count and the offset that continues, so the full text
+    is reachable in successive bounded calls.
+    """
+    name = type(obj).__name__
+    if detail == "summary":
+        return f"{name}: {_preview(obj)}"
+    limit = MAX_INSPECT_CHARS if max_chars <= 0 else min(max_chars, MAX_INSPECT_CHARS)
+    total = len(obj)
+    start = max(0, min(offset, total))
+    chunk = obj[start : start + limit]
+    header = f"{name}: len={total}, showing chars {start}-{start + len(chunk)} of {total}"
+    if not chunk:
+        return header
+    lines = [header, chunk]
+    remaining = total - (start + len(chunk))
+    if remaining > 0:
+        lines.append(
+            f"… {remaining} characters omitted; call describe_object with "
+            f"offset={start + limit} to read more."
+        )
+    return "\n".join(lines)
+
+
 def _describe_fallback(obj, detail) -> str:
     try:
         text = repr(obj)
@@ -611,7 +648,7 @@ def _build_inspectors() -> list[tuple[object, object]]:
     # Generic containers and scalars.
     pairs.append((dict, _describe_mapping))
     pairs.append(((list, tuple, set, frozenset), _describe_sequence))
-    pairs.append(((str, bytes, bytearray), _describe_scalar))
+    pairs.append(((bytes, bytearray), _describe_scalar))
     pairs.append(
         ((int, float, complex, bool, type(None)), _describe_scalar)
     )
@@ -621,18 +658,28 @@ def _build_inspectors() -> list[tuple[object, object]]:
 _INSPECTORS = _build_inspectors()
 
 
-def describe_object(obj, detail: str = "summary") -> str:
+def describe_object(
+    obj, detail: str = "summary", offset: int = 0, max_chars: int = 0
+) -> str:
     """Return a bounded, type-specific description of ``obj``.
 
     ``detail`` selects the depth: ``summary`` (default), ``detail``, or
     ``full``. Unknown values fall back to ``summary``. The result is always
     bounded to ``MAX_INSPECT_CHARS`` characters regardless of the object's
     size.
+
+    ``offset``/``max_chars`` page through string values: ``detail`` or
+    ``full`` on a ``str`` returns its text in a window of ``max_chars``
+    characters (``0`` selects the cap) starting at ``offset``; a truncated
+    window reports the omitted count and the continuation offset. They are
+    ignored for every other type.
     """
     if detail not in _DETAIL_LEVELS:
         detail = "summary"
 
-    if _is_function(obj):
+    if isinstance(obj, str):
+        text = _describe_text(obj, detail, offset=offset, max_chars=max_chars)
+    elif _is_function(obj):
         text = _describe_function(obj, detail)
     else:
         text = None
@@ -642,4 +689,9 @@ def describe_object(obj, detail: str = "summary") -> str:
                 break
         if text is None:
             text = _describe_fallback(obj, detail)
+    if isinstance(obj, str):
+        # The window plus its fixed reporting header/footer is bounded by
+        # construction; the generic cap would only shave the window or cut
+        # off the continuation footer.
+        return text
     return _cap(text)

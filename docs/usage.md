@@ -43,11 +43,16 @@ context through tools:
   `detail='full'` (sample values, a head preview, or source code). NumPy
   arrays, pandas objects, PyTorch tensors and modules, matplotlib figures,
   scikit-learn estimators, and Python functions each get a tailored
-  description; the output never grows with the object's size.
+  description; the output never grows with the object's size. For strings,
+  `detail='detail'` or `detail='full'` returns the text itself in bounded
+  windows paginated with `offset`/`max_chars`.
 - `get_history` reads recent inputs, or a requested IPython history range such
   as `1-5`.
 - `execute_code` runs code in the active shell, allowing it to use live objects
-  and display plots.
+  and display plots. The cell's stdout/stderr and the value of its last
+  expression are returned to the model — bounded to 4,000 characters, head
+  kept with the omitted count when truncated — and echoed to the terminal as
+  if the code had been typed interactively.
 
 For readability, the model's working is styled distinctly from its answer: its
 reasoning (thought) and the intermediate results of its tool calls are shown in

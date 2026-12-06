@@ -284,5 +284,66 @@ class SklearnInspectorTests(unittest.TestCase):
         self.assertIn("fitted: yes", text)
 
 
+def _window(text: str) -> str:
+    """The text window inside a paginated describe_object response."""
+    body = text.split("\n", 1)[1]
+    lines = body.split("\n")
+    if lines and lines[-1].startswith("… "):
+        lines.pop()
+    return "\n".join(lines)
+
+
+class TextInspectionTests(unittest.TestCase):
+    """Strings: cheap preview at summary, paginated full text above it."""
+
+    def test_summary_stays_a_bounded_preview(self):
+        self.assertEqual(describe_object("short"), "str: 'short'")
+        text = describe_object("x" * 500)
+        self.assertTrue(text.startswith("str: '"))
+        self.assertLess(len(text), 120)
+
+    def test_detail_returns_full_text_when_within_the_cap(self):
+        body = "line one\nline two"
+        text = describe_object(body, "detail")
+        self.assertIn(
+            f"str: len={len(body)}, showing chars 0-{len(body)} of {len(body)}",
+            text,
+        )
+        self.assertIn(body, text)
+
+    def test_long_text_reports_omission_and_continuation(self):
+        body = "abcdefgh" * 3_000  # 24,000 characters
+        text = describe_object(body, "full")
+        self.assertIn("str: len=24000, showing chars 0-12000 of 24000", text)
+        self.assertIn("12000 characters omitted", text)
+        self.assertIn("offset=12000", text)
+
+    def test_windows_tile_the_full_text(self):
+        body = "abcdefgh" * 3_000  # 24,000 characters -> two windows
+        first = _window(describe_object(body, "full"))
+        second = _window(describe_object(body, "full", offset=12000))
+        self.assertEqual(first + second, body)
+
+    def test_offsets_clamp_at_both_ends(self):
+        body = "abcdefgh" * 3_000
+        text = describe_object(body, "full", offset=99_999)
+        self.assertIn("showing chars 24000-24000 of 24000", text)
+        self.assertNotIn("omitted", text)
+        text = describe_object(body, "full", offset=-5)
+        self.assertIn("showing chars 0-12000 of 24000", text)
+
+    def test_max_chars_selects_the_window(self):
+        body = "abcdefgh" * 3_000
+        text = describe_object(body, "detail", max_chars=100)
+        self.assertIn("showing chars 0-100 of 24000", text)
+        self.assertIn("23900 characters omitted", text)
+        # Above the hard cap, the cap wins.
+        text = describe_object(body, "full", max_chars=10**9)
+        self.assertIn("showing chars 0-12000 of 24000", text)
+
+    def test_bytes_stay_a_preview(self):
+        self.assertEqual(describe_object(b"raw", "full"), "bytes: b'raw'")
+
+
 if __name__ == "__main__":
     unittest.main()

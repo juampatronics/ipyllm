@@ -227,6 +227,57 @@ class IpyllmMagicsTests(unittest.TestCase):
         self.assertIn("Traceback", output)
         self.assertIn("broken", output)
 
+    def test_execution_returns_captured_output_to_the_model(self):
+        stdout = StringIO()
+        stderr = StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            response = self.magics.execute_code(
+                "print('to stdout')\nimport sys\nprint('to stderr', file=sys.stderr)"
+            )
+
+        self.assertIn("--- stdout ---", response)
+        self.assertIn("to stdout", response)
+        self.assertIn("--- stderr ---", response)
+        self.assertIn("to stderr", response)
+        # Terminal visibility is preserved alongside the model-facing copy.
+        self.assertIn("to stdout", stdout.getvalue())
+        self.assertIn("to stderr", stderr.getvalue())
+
+    def test_execution_returns_last_expression_without_out_prompt_duplication(self):
+        stdout = StringIO()
+        stderr = StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            response = self.magics.execute_code("6 * 7")
+
+        self.assertIn("--- result ---", response)
+        self.assertIn("42", response)
+        self.assertNotIn("Out[", response)
+        # The human still sees the displayhook's Out block on the terminal.
+        self.assertIn("Out[", stdout.getvalue())
+
+    def test_execution_output_is_bounded_and_reports_omission(self):
+        stdout = StringIO()
+        stderr = StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            response = self.magics.execute_code("print('x' * 20_000)")
+
+        self.assertLessEqual(len(response), 4_200)
+        self.assertIn("characters omitted", response)
+        # The full output is still replayed to the terminal.
+        self.assertEqual(len(stdout.getvalue()), 20_001)
+
+    def test_describe_object_string_pagination(self):
+        self.shell.user_ns["long_text"] = "abcdefgh" * 3_000
+        self.addCleanup(self.shell.user_ns.pop, "long_text", None)
+
+        first = self.magics.describe_object("long_text", detail="full")
+        self.assertIn("showing chars 0-12000 of 24000", first)
+        self.assertIn("offset=12000", first)
+
+        second = self.magics.describe_object("long_text", detail="full", offset=12000)
+        self.assertIn("showing chars 12000-24000 of 24000", second)
+        self.assertNotIn("omitted", second)
+
     def test_debug_command_can_be_toggled_and_validates_values(self):
         self.assertFalse(self.magics.debug)
         self.magics._handle_command("--debug on")
