@@ -186,9 +186,11 @@ class IpyllmMagicsTests(unittest.TestCase):
     def test_successful_execution_output_remains_visible(self):
         stdout = StringIO()
         with redirect_stdout(stdout):
-            self.magics.execute_code("print('visible output')")
+            response = self.magics.execute_code("print('visible output')")
 
-        self.assertIn("visible output", stdout.getvalue())
+        # Visible in the tool result the panel renders — not as a raw replay.
+        self.assertIn("visible output", response)
+        self.assertEqual(stdout.getvalue(), "")
 
     def test_execution_errors_are_returned_to_the_model(self):
         stdout = StringIO()
@@ -239,9 +241,9 @@ class IpyllmMagicsTests(unittest.TestCase):
         self.assertIn("to stdout", response)
         self.assertIn("--- stderr ---", response)
         self.assertIn("to stderr", response)
-        # Terminal visibility is preserved alongside the model-facing copy.
-        self.assertIn("to stdout", stdout.getvalue())
-        self.assertIn("to stderr", stderr.getvalue())
+        # The panel is the only surface: no raw replay to the terminal.
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
 
     def test_execution_returns_last_expression_without_out_prompt_duplication(self):
         stdout = StringIO()
@@ -252,8 +254,8 @@ class IpyllmMagicsTests(unittest.TestCase):
         self.assertIn("--- result ---", response)
         self.assertIn("42", response)
         self.assertNotIn("Out[", response)
-        # The human still sees the displayhook's Out block on the terminal.
-        self.assertIn("Out[", stdout.getvalue())
+        # No raw replay: the result section is the only copy of the value.
+        self.assertEqual(stdout.getvalue(), "")
 
     def test_execution_output_is_bounded_and_reports_omission(self):
         stdout = StringIO()
@@ -263,8 +265,8 @@ class IpyllmMagicsTests(unittest.TestCase):
 
         self.assertLessEqual(len(response), 4_200)
         self.assertIn("characters omitted", response)
-        # The full output is still replayed to the terminal.
-        self.assertEqual(len(stdout.getvalue()), 20_001)
+        # No raw replay: the bounded result is the only copy.
+        self.assertEqual(stdout.getvalue(), "")
 
     def test_describe_object_string_pagination(self):
         self.shell.user_ns["long_text"] = "abcdefgh" * 3_000

@@ -50,9 +50,10 @@ context through tools:
   as `1-5`.
 - `execute_code` runs code in the active shell, allowing it to use live objects
   and display plots. The cell's stdout/stderr and the value of its last
-  expression are returned to the model — bounded to 4,000 characters, head
-  kept with the omitted count when truncated — and echoed to the terminal as
-  if the code had been typed interactively.
+  expression are returned to the model and shown with the code in the tool
+  result panel — bounded to 4,000 characters, head kept with the omitted
+  count when truncated. In debug mode (`--debug on`) the cell instead runs
+  uncaptured, with raw output straight on the terminal.
 
 For readability, the model's working is styled distinctly from its answer: its
 reasoning (thought) and the intermediate results of its tool calls are shown in

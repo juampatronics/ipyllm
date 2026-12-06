@@ -247,13 +247,13 @@ def _route_to_display(original, sink):
 
 @contextmanager
 def _capture_cell_output(shell):
-    """Run a cell with stdout/stderr captured and the ``Out`` block split out.
+    """Run a cell with stdout/stderr captured, keeping the ``Out`` block out.
 
-    The displayhook's writer methods are temporarily redirected to a side
-    buffer, so the captured stdout holds only what the code itself printed,
-    while the displayhook's ``Out[...]`` block is reported separately.
-    Yields ``(out, err, display)`` StringIO buffers; the shell is left
-    exactly as found.
+    The displayhook's writer methods are temporarily redirected to a
+    throwaway buffer, so the captured stdout holds only what the code itself
+    printed: the displayhook's ``Out[...]`` block would duplicate the result
+    section, prompt formatting and ANSI and all. Yields ``(out, err)``
+    StringIO buffers; the shell is left exactly as found.
     """
     out, err, display = StringIO(), StringIO(), StringIO()
     hook = shell.displayhook
@@ -264,7 +264,7 @@ def _capture_cell_output(shell):
         setattr(hook, name, _route_to_display(original, display))
     try:
         with redirect_stdout(out), redirect_stderr(err):
-            yield out, err, display
+            yield out, err
     finally:
         for name, original in saved.items():
             setattr(hook, name, original)
@@ -1070,31 +1070,26 @@ for other types."""
         """Execute Python code in the currently running IPython session.
 
         The cell's stdout/stderr and the value of its last expression are
-        returned to the caller (bounded, head-kept) and echoed to the
-        terminal as if the code had been typed interactively.
+        returned to the caller (bounded, head-kept); the tool result panel
+        shows them next to the code that produced them. In debug mode the
+        cell runs uncaptured and its raw output goes straight to the
+        terminal.
         """
         self._recorder.record_executed_code(code)
         shell = self._get_shell()
-        real_out, real_err = sys.stdout, sys.stderr
-        showtraceback = shell.showtraceback
-        if not self.debug:
+        out = err = None
+        if self.debug:
+            # Debug mode exists for raw terminal visibility: run uncaptured.
+            result = shell.run_cell(code, store_history=True)
+        else:
+            showtraceback = shell.showtraceback
             shell.showtraceback = lambda *args, **kwargs: None
-        try:
-            with _capture_cell_output(shell) as (out, err, display):
-                result = shell.run_cell(code, store_history=True)
-        finally:
-            if not self.debug:
+            try:
+                with _capture_cell_output(shell) as (out_buf, err_buf):
+                    result = shell.run_cell(code, store_history=True)
+                out, err = out_buf.getvalue(), err_buf.getvalue()
+            finally:
                 shell.showtraceback = showtraceback
-        # The terminal sees what it would have seen interactively: the code's
-        # own output first, then the displayhook's ``Out`` block.
-        for stream, text in (
-            (real_out, out.getvalue()),
-            (real_err, err.getvalue()),
-            (real_out, display.getvalue()),
-        ):
-            if text:
-                stream.write(text)
-                stream.flush()
         error = result.error_before_exec or result.error_in_exec
         if error is not None:
             return ToolOutcome.error(
@@ -1107,8 +1102,11 @@ for other types."""
                 ),
                 retryable=False,
             )
+        if out is None:
+            # Debug mode: the output already went to the terminal.
+            return "Execution completed successfully."
         return (
-            _execution_output(result, out.getvalue(), err.getvalue())
+            _execution_output(result, out, err)
             or "Execution completed successfully."
         )
 
