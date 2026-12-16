@@ -118,7 +118,10 @@ the timeout in `ipython_config.py` with
 
 Only run commands you intended to execute. Command output may contain
 credentials, private paths, or other sensitive data; review it and your model
-provider's data handling before sending it.
+provider's data handling before sending it. Running the session inside a
+Docker sandbox contains command execution on the machine, but not what its
+output sends to the provider; see
+[Sandboxing ipyllm](https://juampatronics.com/posts/sandboxing_ipyllm/).
 
 ## Diagnose the last error
 
@@ -180,7 +183,8 @@ continuing.
 
 The usual caveats apply: embedded code is not sandboxed, and anything you ask
 the model to inspect or execute has the same permissions as the running
-process.
+process. Running the script inside a Docker sandbox contains this; see
+[Sandboxing ipyllm](https://juampatronics.com/posts/sandboxing_ipyllm/).
 
 ## Use Agent Skills
 
@@ -492,6 +496,17 @@ shell. The approval prompt requires the exact response `yes`.
     or modify files, use the network, and change session objects. Approval is a
     review step, not a security boundary. Use trusted models/providers and do
     not expose secrets to a provider that should not receive them.
+
+!!! tip "There is a contained setup"
+    Run the IPython session itself inside a [Docker
+    sandbox](https://docs.docker.com/ai/sandboxes/): ipyllm runs there
+    unchanged as an ordinary pip package, while the microVM boundary, an
+    egress allowlist, and host-side credential injection limit what
+    model-executed code can reach on your machine, so approval becomes a
+    review step with contained consequences. Setup steps, verification
+    probes, and the limits (provider-bound data and a directly mounted
+    workspace stay outside the containment) are documented in
+    [Sandboxing ipyllm](https://juampatronics.com/posts/sandboxing_ipyllm/).
 
 ## Configuration file (`.ipyllmrc`)
 

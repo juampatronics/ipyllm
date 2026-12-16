@@ -17,3 +17,10 @@ Start with the [installation guide](installation.md), then see
     sandboxed and can access files, the network, and session objects. Enable
     approval when you want to review code before execution; approval is not a
     security boundary.
+
+!!! tip "There is a contained setup"
+    Run the session inside a [Docker sandbox](https://docs.docker.com/ai/sandboxes/)
+    and model-executed code is confined to an isolated microVM: the host
+    filesystem beyond the workspace, the network, and your credentials stay
+    out of its reach. See [Sandboxing ipyllm](https://juampatronics.com/posts/sandboxing_ipyllm/)
+    for the approach, its verification, and its limits.
