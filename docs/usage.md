@@ -267,7 +267,9 @@ How a referenced file reaches the model depends on its type:
 
 - **Text files** (code, Markdown, CSV, JSON, plain text, …) contribute their
   content, labeled with the file name, so the model reads them inline. Each
-  file's content is limited to 12,000 characters.
+  file's content is limited to 12,000 characters, and all files in one
+  prompt share a 48,000-character total budget; when the budget runs out,
+  the remaining files are omitted and the prompt marker says so.
 - **Media files** (images, audio, video, and PDF) are sent as
   `llm` attachments. They must be a type your model supports; otherwise `llm`
   reports the unsupported type.

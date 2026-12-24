@@ -17,7 +17,14 @@
 import importlib
 import unittest
 
-from ipyllm.inspectors import MAX_INSPECT_CHARS, describe_object
+from types import SimpleNamespace
+
+from ipyllm.inspectors import (
+    _describe_torch_tensor,
+    _inspector_pairs,
+    MAX_INSPECT_CHARS,
+    describe_object,
+)
 
 
 def _has(module: str) -> bool:
@@ -195,10 +202,54 @@ class FallbackTests(unittest.TestCase):
         text = describe_object(Broken())
         self.assertIn("Broken", text)
 
+    def test_hostile_mapping_getitem_does_not_raise(self):
+        class BrokenMapping(dict):
+            def __getitem__(self, key):
+                raise RuntimeError("boom")
+
+        text = describe_object(BrokenMapping({"a": 1}), "detail")
+        self.assertIn("length=1", text)
+        self.assertIn("unavailable: RuntimeError", text)
+
+    def test_hostile_sequence_iteration_does_not_raise(self):
+        class BrokenSequence(list):
+            def __iter__(self):
+                raise RuntimeError("boom")
+
+        text = describe_object(BrokenSequence([1, 2]), "detail")
+        self.assertIn("length=2", text)
+        self.assertIn("iteration unavailable", text)
+
+    def test_inspector_pairs_resolves_optional_libraries(self):
+        # Resolution is lazy: a library imported after module load (as in
+        # this test process) must still be dispatched to its inspector.
+        pairs = _inspector_pairs()
+        fn_names = {getattr(fn, "__name__", "") for _, fn in pairs}
+        if _has("numpy"):
+            self.assertIn("_describe_numpy_array", fn_names)
+        if _has("pandas"):
+            self.assertIn("_describe_pandas_dataframe", fn_names)
+
     def test_invalid_detail_falls_back_to_summary(self):
         text = describe_object([1, 2, 3], detail="bogus")
         self.assertIn("length=3", text)
         self.assertNotIn("+", text)
+
+    def test_torch_tensor_stats_skipped_above_element_bound(self):
+        # No torch needed: the bound is checked before any torch import.
+        tensor = SimpleNamespace(
+            shape=[10_000_001],
+            dtype="float32",
+            device="cuda",
+            element_size=lambda: 4,
+            nelement=lambda: 10_000_001,
+            numel=lambda: 10_000_001,
+            requires_grad=False,
+            grad=None,
+        )
+        text = _describe_torch_tensor(tensor, "detail")
+        self.assertIn("stats: skipped", text)
+        self.assertIn("10,000,001", text)
 
     def test_output_never_exceeds_hard_cap(self):
         class Huge:

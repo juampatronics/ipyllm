@@ -37,7 +37,9 @@ from ipyllm.outcomes import (
     INTERNAL_ERROR,
     INVALID_ARGUMENT,
     OK,
+    PERMISSION_DENIED,
     RESOURCE_MISSING,
+    TRUNCATED,
     ToolOutcome,
 )
 from ipyllm.recorder import _read_saved_requests
@@ -265,8 +267,18 @@ class IpyllmMagicsTests(unittest.TestCase):
 
         self.assertLessEqual(len(response), 4_200)
         self.assertIn("characters omitted", response)
+        self.assertIn("code: truncated", response)
         # No raw replay: the bounded result is the only copy.
         self.assertEqual(stdout.getvalue(), "")
+
+    def test_execution_output_containing_omitted_phrase_is_not_partial(self):
+        # User output that merely says "characters omitted" must not be
+        # misread as truncation; only the truncation flag counts.
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            response = self.magics.execute_code("print('characters omitted')")
+        self.assertNotIn("code: truncated", response)
+        self.assertIn("characters omitted", response)
 
     def test_describe_object_string_pagination(self):
         self.shell.user_ns["long_text"] = "abcdefgh" * 3_000
@@ -340,12 +352,18 @@ class IpyllmMagicsTests(unittest.TestCase):
         self.assertIn("outlier_fence=", detail)
         self.assertIn("missing=1", detail)
 
-    def test_describe_object_invalid_detail_falls_back(self):
+    def test_describe_object_invalid_detail_is_invalid_argument(self):
         self.shell.user_ns["scalar_test"] = 3.5
         self.addCleanup(self.shell.user_ns.pop, "scalar_test", None)
 
         response = self.magics.describe_object("scalar_test", detail="nonsense")
-        self.assertIn("float", response)
+        self.assertIn("code: invalid_argument", response)
+        self.assertNotIn("float", response)
+        # Negative offsets are rejected the same way.
+        response = self.magics.describe_object(
+            "scalar_test", detail="summary", offset=-1
+        )
+        self.assertIn("code: invalid_argument", response)
 
     def test_describe_object_is_registered_tool(self):
         self.magics.llm("hello")
@@ -367,6 +385,16 @@ class IpyllmMagicsTests(unittest.TestCase):
         get_range.assert_called_once_with("1-40", raw=True)
         self.assertIn("In [1:0]:", response)
         self.assertNotIn("In [1:30]:", response)
+
+    def test_history_over_cap_is_partial(self):
+        history = self.shell.history_manager
+        entries = [(1, number, "x" * 2_000) for number in range(30)]
+        with patch.object(
+            history, "get_range_by_str", return_value=iter(entries)
+        ):
+            response = self.magics.get_history("1-30")
+        self.assertIn("code: truncated", response)
+        self.assertIn("(earlier history truncated)", response)
 
     def test_approval_mode_requires_exact_yes(self):
         self.magics.require_approval = True
@@ -1220,8 +1248,10 @@ class AtReferenceTests(unittest.TestCase):
         )
         self.assertEqual(prompt, "Summarize [file: alpha.py]")
         self.assertEqual(len(fragments), 1)
-        self.assertIn("[file: alpha.py]", fragments[0])
-        self.assertIn("alpha = 1", fragments[0])
+        # Raw content only: the label lives in the prompt marker, and
+        # provenance travels via Fragment.source.
+        self.assertEqual(fragments[0], "alpha = 1\n")
+        self.assertEqual(fragments[0].source, str((self.root / "alpha.py").resolve()))
         self.assertEqual(attachments, [])
 
     def test_image_becomes_an_attachment(self):
@@ -1301,8 +1331,25 @@ class AtReferenceTests(unittest.TestCase):
         big = self.root / "big.txt"
         big.write_text("x" * 20_000, encoding="utf-8")
         _, fragments, _ = self.magics._parse_resources("Read @big.txt")
-        content = fragments[0].split("\n", 1)[1]
-        self.assertLessEqual(len(content), 12_000)
+        self.assertLessEqual(len(fragments[0]), 12_000)
+        self.assertEqual(fragments[0].source, str(big.resolve()))
+
+    def test_empty_file_is_not_a_budget_omission(self):
+        (self.root / "empty.txt").write_text("", encoding="utf-8")
+        prompt, fragments, _ = self.magics._parse_resources("Read @empty.txt")
+        self.assertEqual(prompt, "Read [file: empty.txt]")
+        self.assertEqual(fragments, [])
+
+    def test_total_fragment_budget_is_enforced(self):
+        names = []
+        for index in range(5):
+            name = f"big{index}.txt"
+            (self.root / name).write_text("x" * 12_000, encoding="utf-8")
+            names.append(f"@{name}")
+        prompt, fragments, _ = self.magics._parse_resources("Read " + " ".join(names))
+        # Four files at the per-file cap exhaust the 48,000-char total.
+        self.assertEqual(len(fragments), 4)
+        self.assertIn("omitted", prompt)
 
     def test_llm_passes_fragments_and_attachments_to_the_conversation(self):
         self.magics._conversation = FakeConversation()
@@ -1388,10 +1435,42 @@ class ToolOutcomeRenderingTests(unittest.TestCase):
         runtime = ToolOutcome.from_exception(RuntimeError("boom"), "list_variables")
         self.assertEqual(runtime.code, INTERNAL_ERROR)
         self.assertFalse(runtime.retryable)
+        # Permission and bare-OSError failures are not "server is down".
+        self.assertEqual(
+            ToolOutcome.from_exception(PermissionError("denied"), "execute_code").code,
+            PERMISSION_DENIED,
+        )
+        self.assertEqual(
+            ToolOutcome.from_exception(OSError("nope"), "execute_code").code,
+            INTERNAL_ERROR,
+        )
+
+    def test_from_exception_bounds_detail(self):
+        outcome = ToolOutcome.from_exception(RuntimeError("s" * 2000), "list_variables")
+        self.assertLessEqual(len(outcome.summary), 550)
+        self.assertTrue(outcome.summary.endswith("… (truncated)"))
 
     def test_rejects_unknown_status(self):
         with self.assertRaises(ValueError):
             ToolOutcome(status="mystery", code=OK, summary="x")
+
+    def test_rejects_bad_code_and_status_code_pairings(self):
+        with self.assertRaises(ValueError):
+            ToolOutcome(status="success", code="bogus", summary="x")
+        with self.assertRaises(ValueError):
+            ToolOutcome(status="success", code=INTERNAL_ERROR, summary="x")
+        with self.assertRaises(ValueError):
+            ToolOutcome(status="error", code=OK, summary="x")
+
+    def test_partial_renders_as_truncated(self):
+        outcome = ToolOutcome.partial(
+            code=TRUNCATED,
+            summary="output",
+            next_step="Re-run with smaller prints.",
+        )
+        self.assertIn("code: truncated", outcome.to_model())
+        self.assertIn("next: Re-run with smaller prints.", outcome.to_model())
+        self.assertIn("◐", outcome.to_user())
 
 
 class ToolOutcomeIntegrationTests(unittest.TestCase):

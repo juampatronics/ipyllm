@@ -45,7 +45,12 @@ OK = "ok"
 INVALID_ARGUMENT = "invalid_argument"
 RESOURCE_MISSING = "resource_missing"
 EXECUTION_FAILED = "execution_failed"
+PERMISSION_DENIED = "permission_denied"
+TRUNCATED = "truncated"
 INTERNAL_ERROR = "internal_error"
+_CODES = frozenset(
+    {OK, INVALID_ARGUMENT, RESOURCE_MISSING, EXECUTION_FAILED, PERMISSION_DENIED, TRUNCATED, INTERNAL_ERROR}
+)
 
 # Human-facing markers for the user rendering (the trace log and terminal are
 # UTF-8, and the display layer already uses Unicode such as ``·``).
@@ -64,7 +69,13 @@ _NEXT_STEPS = {
     ),
     EXECUTION_FAILED: (
         "Retry the call once; if it still fails, the dependency or server is "
-        "down."
+        "unreachable."
+    ),
+    PERMISSION_DENIED: (
+        "Check the path and its permissions; do not retry unchanged."
+    ),
+    TRUNCATED: (
+        "Call again with a narrower request to see the omitted part."
     ),
     INTERNAL_ERROR: (
         "Unexpected failure: report the tool name and the error text."
@@ -73,12 +84,21 @@ _NEXT_STEPS = {
 
 
 def _classify_exception(exc: BaseException) -> str:
-    """Map an exception to a stable category, most-specific first."""
+    """Map an exception to a stable category, most-specific first.
+
+    Best-effort only, for uncaught exceptions reaching ``from_exception``:
+    expected failures (a missing variable, a bad argument) should be
+    returned as explicit outcomes by the tool itself, not inferred here.
+    """
+    if isinstance(exc, PermissionError):
+        return PERMISSION_DENIED
     if isinstance(exc, (KeyError, LookupError, FileNotFoundError)):
         return RESOURCE_MISSING
     if isinstance(exc, (ValueError, TypeError)):
         return INVALID_ARGUMENT
-    if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+    # Bare OSError (and other local filesystem errors) is deliberately not
+    # EXECUTION_FAILED: that category means "unreachable dependency/server".
+    if isinstance(exc, (ConnectionError, TimeoutError)):
         return EXECUTION_FAILED
     return INTERNAL_ERROR
 
@@ -105,6 +125,12 @@ class ToolOutcome:
     def __post_init__(self) -> None:
         if self.status not in _STATUS_MARKERS:
             raise ValueError(f"Unknown outcome status: {self.status!r}")
+        if self.code not in _CODES:
+            raise ValueError(f"Unknown outcome code: {self.code!r}")
+        if self.code == OK and self.status != SUCCESS:
+            raise ValueError("Only a success outcome may use code OK")
+        if self.status == SUCCESS and self.code != OK:
+            raise ValueError("A success outcome must use code OK")
 
     # -- rendering ----------------------------------------------------------
 
@@ -159,13 +185,18 @@ class ToolOutcome:
         Only genuinely transient failures (network/timeout) are marked
         retryable; a deterministic failure (bad argument, missing resource)
         needs a different input, so retrying the same call is not sensible.
+        The exception text is bounded: an error message can itself contain
+        a secret, and an unbounded message would leak it verbatim.
         """
         code = _classify_exception(exc)
         transient = isinstance(exc, (ConnectionError, TimeoutError))
+        detail = str(exc)
+        if len(detail) > 500:
+            detail = detail[:500] + "… (truncated)"
         return cls(
             status=ERROR,
             code=code,
-            summary=f"{tool_name} failed: {type(exc).__name__}: {exc}",
+            summary=f"{tool_name} failed: {type(exc).__name__}: {detail}",
             next_step=_NEXT_STEPS[code],
             retryable=transient,
         )

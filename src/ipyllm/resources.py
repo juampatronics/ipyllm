@@ -18,9 +18,13 @@ from pathlib import Path
 
 import llm
 from IPython.core.error import UsageError
+from llm.utils import Fragment, mimetype_from_path
 
 MAX_FILE_CONTENT_CHARS = 12_000
 MAX_DIR_FILES = 100
+# Total budget across every @reference in one prompt, so a directory
+# expansion cannot inject an unbounded number of per-file caps.
+MAX_TOTAL_FRAGMENT_CHARS = 48_000
 MEDIA_PREFIXES = ("image/", "audio/", "video/")
 MEDIA_TYPES = {"application/pdf"}
 _AT_REFERENCE = re.compile(r"@([^\s@]+)")
@@ -52,8 +56,6 @@ def _list_dir_files(root: Path) -> tuple[list[Path], bool]:
 
 def _detect_type(path: Path) -> str | None:
     try:
-        from llm.utils import mimetype_from_path
-
         detected = mimetype_from_path(str(path))
         if detected:
             return detected
@@ -69,19 +71,20 @@ def _display_name(path: Path) -> str:
         return str(path)
 
 
-def _is_media_file(path: Path) -> bool:
-    detected = _detect_type(path)
+def _is_media_file(detected: str | None) -> bool:
     if detected is None:
         return False
     return detected.startswith(MEDIA_PREFIXES) or detected in MEDIA_TYPES
 
 
-def _read_text_resource(path: Path) -> str:
-    detected = _detect_type(path) or ""
-    is_known_text = detected.startswith("text/")
+def _read_text_resource(path: Path, detected: str | None, limit: int) -> str:
+    """Read ``path`` as text, truncated to ``limit`` characters."""
+    if limit <= 0:
+        return ""
+    is_known_text = (detected or "").startswith("text/")
     try:
         with path.open("rb") as handle:
-            raw = handle.read(MAX_FILE_CONTENT_CHARS * 4 + 4)
+            raw = handle.read(limit * 4 + 4)
     except OSError as exc:
         raise UsageError(f"Cannot read {path}: {exc}") from exc
     if b"\x00" in raw[:8192]:
@@ -101,14 +104,22 @@ def _read_text_resource(path: Path) -> str:
                 "Use an image, audio, video, or PDF, or convert it to a "
                 "text file."
             ) from None
-    if len(content) > MAX_FILE_CONTENT_CHARS:
-        content = content[:MAX_FILE_CONTENT_CHARS]
+    if len(content) > limit:
+        content = content[:limit]
     return content
 
 
 def _resolve_reference(
-    reference: str, seen: set[Path]
-) -> tuple[str, list[str], list]:
+    reference: str, seen: set[Path], budget: list[int]
+) -> tuple[str, list[Fragment], list]:
+    """Resolve one ``@reference``, spending from the shared ``budget``.
+
+    Text files become ``llm.Fragment`` objects carrying only their raw
+    content, with ``source`` set to the resolved path — the label stays in
+    the rewritten prompt marker, so fragment identity is the content alone
+    and ``LogStore`` records provenance via ``ensure_fragment``.
+    ``budget[0]`` is the remaining total fragment character allowance.
+    """
     path = Path(reference).expanduser()
     if not path.is_absolute():
         path = Path.cwd() / path
@@ -125,33 +136,45 @@ def _resolve_reference(
     else:
         return f"@{reference}", [], []
 
-    fragments: list[str] = []
+    fragments: list[Fragment] = []
     attachments: list = []
+    omitted = 0
     for file in files:
         resolved = file.resolve()
         if resolved in seen:
             continue
         seen.add(resolved)
-        if _is_media_file(file):
+        detected = _detect_type(file)
+        if _is_media_file(detected):
             attachments.append(llm.Attachment(path=str(file)))
-        else:
-            content = _read_text_resource(file)
-            fragments.append(f"[file: {_display_name(file)}]\n{content}")
+            continue
+        if budget[0] <= 0:
+            omitted += 1
+            continue
+        limit = min(MAX_FILE_CONTENT_CHARS, budget[0])
+        content = _read_text_resource(file, detected, limit)
+        if content:
+            fragments.append(Fragment(content, source=str(resolved)))
+            budget[0] -= len(content)
+        # An empty file contributes nothing but is not a budget omission.
+    if omitted:
+        marker += f" ({omitted} file(s) omitted: fragment budget)"
     return marker, fragments, attachments
 
 
-def parse_resources(prompt: str) -> tuple[str, list[str], list]:
+def parse_resources(prompt: str) -> tuple[str, list[Fragment], list]:
     """Replace resolvable ``@path`` references and collect their contents."""
-    fragments: list[str] = []
+    fragments: list[Fragment] = []
     attachments: list = []
     seen: set[Path] = set()
+    budget = [MAX_TOTAL_FRAGMENT_CHARS]
     parts: list[str] = []
     last = 0
     for match in _AT_REFERENCE.finditer(prompt):
         start, end = match.span()
         if start == 0 or prompt[start - 1].isspace():
             marker, resource_fragments, resource_attachments = _resolve_reference(
-                match.group(1), seen
+                match.group(1), seen, budget
             )
             parts.append(prompt[last:start])
             parts.append(marker)

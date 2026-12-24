@@ -65,6 +65,9 @@ _MAX_PREVIEW = 12
 _PREVIEW_CHARS = 80
 # Fallback (unknown-type) representation budget.
 _FALLBACK_CHARS = 4_000
+# Max elements a torch tensor may have before detail/full stats are skipped
+# instead of materialising a CPU float copy.
+_MAX_TORCH_STAT_ELEMENTS = 1_000_000
 
 _DETAIL_LEVELS = ("summary", "detail", "full")
 
@@ -366,6 +369,12 @@ def _describe_torch_tensor(tensor, detail) -> str:
     )
     if detail == "summary":
         return "\n".join(lines)
+    if tensor.numel() > _MAX_TORCH_STAT_ELEMENTS:
+        lines.append(
+            f"stats: skipped ({tensor.numel():,} elements; use execute_code "
+            "for aggregates)"
+        )
+        return "\n".join(lines)
     import torch
 
     try:
@@ -503,7 +512,10 @@ def _describe_sklearn_estimator(est, detail) -> str:
         for name in sorted(vars(est)):
             if name.startswith("_") or not name.endswith("_"):
                 continue
-            value = getattr(est, name, None)
+            try:
+                value = getattr(est, name, None)
+            except Exception as exc:  # noqa: BLE001 - a property may raise
+                value = f"<unavailable: {type(exc).__name__}>"
             lines.append(f"fitted {name}: {_preview(value)}")
     return "\n".join(lines)
 
@@ -549,12 +561,20 @@ def _describe_mapping(mapping, detail) -> str:
     lines = [f"{type(mapping).__name__} length={length}"]
     if detail == "summary":
         return "\n".join(lines)
-    keys = list(mapping.keys())
+    try:
+        keys = list(mapping.keys())
+    except Exception as exc:  # noqa: BLE001 - a hostile .keys() must not kill us
+        return f"{type(mapping).__name__} length={length} (keys unavailable: {type(exc).__name__})"
     shown = keys[:_MAX_NAMES]
     extra = len(keys) - len(shown)
     lines.append(_names_line("keys", [str(k) for k in shown]))
     for key in shown:
-        lines.append(f"  {key!r} = {_preview(mapping[key])}")
+        try:
+            value = mapping[key]
+        except Exception as exc:  # noqa: BLE001 - __getitem__ is user code
+            lines.append(f"  {key!r} = <unavailable: {type(exc).__name__}>")
+            continue
+        lines.append(f"  {key!r} = {_preview(value)}")
     if extra > 0:
         lines.append(f"  … (+{extra} more)")
     return "\n".join(lines)
@@ -565,8 +585,12 @@ def _describe_sequence(seq, detail) -> str:
     lines = [f"{type(seq).__name__} length={length}"]
     if detail == "summary":
         return "\n".join(lines)
+    try:
+        head = list(seq)[:_MAX_PREVIEW]
+    except Exception as exc:  # noqa: BLE001 - __iter__ is user code
+        return f"{type(seq).__name__} length={length} (iteration unavailable: {type(exc).__name__})"
     items = []
-    for item in list(seq)[:_MAX_PREVIEW]:
+    for item in head:
         items.append(_preview(item))
     extra = length - len(items)
     text = "[" + ", ".join(items)
@@ -622,40 +646,51 @@ def _describe_fallback(obj, detail) -> str:
 # --- Dispatcher ------------------------------------------------------------
 
 
-def _build_inspectors() -> list[tuple[object, object]]:
+# Inspector definitions in dispatch order, most-specific first. Functions
+# are checked separately before this table. Resolved lazily by
+# ``_inspector_pairs`` — a static table built at import time would miss
+# libraries (pandas, torch, ...) imported after ``%load_ext ipyllm``.
+_INSPECTOR_DEFS: list[tuple[str, str, object]] = [
+    ("matplotlib.figure", "Figure", _describe_matplotlib_figure),
+    ("sklearn.base", "BaseEstimator", _describe_sklearn_estimator),
+    ("torch.nn", "Module", _describe_torch_module),
+    ("torch", "Tensor", _describe_torch_tensor),
+    ("pandas", "DataFrame", _describe_pandas_dataframe),
+    ("pandas", "Series", _describe_pandas_series),
+    ("numpy", "ndarray", _describe_numpy_array),
+    ("numpy", "generic", _describe_scalar),
+]
+_GENERIC_INSPECTORS: list[tuple[object, object]] = [
+    (dict, _describe_mapping),
+    ((list, tuple, set, frozenset), _describe_sequence),
+    ((bytes, bytearray), _describe_scalar),
+    ((int, float, complex, bool, type(None)), _describe_scalar),
+]
+_resolved_inspectors: list[tuple[object, object]] = []
+
+
+def _inspector_pairs() -> list[tuple[object, object]]:
     """Ordered ``(class_or_tuple, inspector)`` pairs, most-specific first.
 
-    Optional dependencies are imported lazily; a missing library simply omits
-    its inspector(s). Functions are checked separately before this table.
+    Resolves any definition not yet resolved, so a library imported after
+    the extension loaded becomes inspectable on the next call. Failed
+    imports are retried on each call; they fail fast.
     """
-    pairs: list[tuple[object, object]] = []
-
-    def add(module: str, name: str, inspector) -> None:
+    resolved_by_fn = {id(fn): cls for cls, fn in _resolved_inspectors}
+    for module, name, inspector in _INSPECTOR_DEFS:
+        if id(inspector) in resolved_by_fn:
+            continue
         cls = _optional_class(module, name)
         if cls is not None:
-            pairs.append((cls, inspector))
-
-    # Structured types (check before generic containers).
-    add("matplotlib.figure", "Figure", _describe_matplotlib_figure)
-    add("sklearn.base", "BaseEstimator", _describe_sklearn_estimator)
-    add("torch.nn", "Module", _describe_torch_module)
-    add("torch", "Tensor", _describe_torch_tensor)
-    add("pandas", "DataFrame", _describe_pandas_dataframe)
-    add("pandas", "Series", _describe_pandas_series)
-    add("numpy", "ndarray", _describe_numpy_array)
-    add("numpy", "generic", _describe_scalar)
-
-    # Generic containers and scalars.
-    pairs.append((dict, _describe_mapping))
-    pairs.append(((list, tuple, set, frozenset), _describe_sequence))
-    pairs.append(((bytes, bytearray), _describe_scalar))
-    pairs.append(
-        ((int, float, complex, bool, type(None)), _describe_scalar)
+            _resolved_inspectors.append((cls, inspector))
+    # Definition order, not resolution order, governs dispatch.
+    ordered = sorted(
+        _resolved_inspectors,
+        key=lambda pair: next(
+            i for i, (_, _, fn) in enumerate(_INSPECTOR_DEFS) if fn is pair[1]
+        ),
     )
-    return pairs
-
-
-_INSPECTORS = _build_inspectors()
+    return ordered + _GENERIC_INSPECTORS
 
 
 def describe_object(
@@ -682,13 +717,16 @@ def describe_object(
     elif _is_function(obj):
         text = _describe_function(obj, detail)
     else:
-        text = None
-        for cls, inspector in _INSPECTORS:
-            if isinstance(obj, cls):
-                text = inspector(obj, detail)
-                break
-        if text is None:
-            text = _describe_fallback(obj, detail)
+        try:
+            text = None
+            for cls, inspector in _inspector_pairs():
+                if isinstance(obj, cls):
+                    text = inspector(obj, detail)
+                    break
+            if text is None:
+                text = _describe_fallback(obj, detail)
+        except Exception as exc:  # noqa: BLE001 - inspection must not crash the tool
+            text = f"{type(obj).__name__}: (inspection unavailable: {type(exc).__name__})"
     if isinstance(obj, str):
         # The window plus its fixed reporting header/footer is bounded by
         # construction; the generic cap would only shave the window or cut
